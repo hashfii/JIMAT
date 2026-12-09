@@ -1,0 +1,4 @@
+Taruh file audio sampel suara referensi (.wav) untuk Voice Cloning (JIMAT BUNSHIN) di folder ini.
+Contoh: suara_host.wav (durasi disarankan 5-15 detik, jernih, tanpa noise/BGM).
+
+Catatan: File teks berawalan underscore (_) seperti file ini otomatis diabaikan oleh aplikasi.

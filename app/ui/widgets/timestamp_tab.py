@@ -1,0 +1,661 @@
+import json
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.document_reader import FILE_DIALOG_FILTER, read_document
+from core.timestamp_engine import (
+    TimestampSegment,
+    ValidationResult,
+    auto_fix_segments,
+    export_segments_csv,
+    export_segments_srt,
+    extract_timestamps_auto,
+    format_manifest_txt,
+    format_seconds,
+    parse_manifest_txt,
+    validate_segments,
+)
+
+
+class ClaudeImportDialog(QDialog):
+    """Dialog to paste or load timestamp output from Claude / GPT or any supported file."""
+
+    def __init__(self, default_dir="", parent=None):
+        super().__init__(parent)
+        self.default_dir = default_dir
+        self.detected_format = ""
+        self.setWindowTitle("Import / Paste Timestamp (Claude / GPT / Semua Format)")
+        self.resize(800, 540)
+
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "Paste hasil timestamp dari AI (Claude / ChatGPT / Gemini) atau muat dari file apa saja.\n"
+            "Mendukung: Teks bebas, blok ```json```/```csv```/```srt```, JSON/JSONL, YAML, Key-Value (Start:/End:),\n"
+            "Tabel Markdown/CSV/Excel, Subtitle (.srt/.vtt/.ass/.sbv/.lrc), Word (.docx/.doc/.rtf), PDF, HTML, Chapter List."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9aa6b2;")
+        layout.addWidget(hint)
+
+        top = QHBoxLayout()
+        load_btn = QPushButton("📂 Muat dari File (Semua Format)")
+        load_btn.clicked.connect(self._load_file)
+        top.addWidget(load_btn)
+        self.file_badge = QLabel("")
+        self.file_badge.setStyleSheet("color:#8f9aa6;")
+        top.addWidget(self.file_badge)
+        top.addStretch()
+        layout.addLayout(top)
+
+        self.editor = QTextEdit()
+        self.editor.setPlaceholderText("Paste daftar timestamp Claude/GPT/Gemini atau isi file di sini...")
+        layout.addWidget(self.editor, 1)
+
+        self.merge_existing = QCheckBox(
+            "Pertahankan teks narasi & catatan editor yang sudah ada (cocokkan nomor Part)"
+        )
+        self.merge_existing.setChecked(True)
+        layout.addWidget(self.merge_existing)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("Import Timestamp")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _load_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Pilih File Timestamp / Dokumen", self.default_dir, FILE_DIALOG_FILTER
+        )
+        if path:
+            try:
+                text, fmt = read_document(path)
+                self.detected_format = fmt
+                self.file_badge.setText(f"{Path(path).name} ({fmt})")
+                self.editor.setPlainText(text)
+            except Exception as exc:
+                QMessageBox.warning(self, "Gagal Membaca File", f"Tidak bisa membaca {path}:\n{exc}")
+
+
+class BulkTimestampEditDialog(QDialog):
+    """Bulk plain-text editor for fast timestamp repair."""
+
+    def __init__(self, initial_text: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Perbaiki Timestamp Massal (Mode Teks)")
+        self.resize(820, 520)
+
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "Edit langsung format: FILE_STEM | MODE (310 atau full) | HH:MM:SS - HH:MM:SS | CATATAN\n"
+            "Tips: Baris diawali # diabaikan. Klik Simpan untuk mem-parse dan memvalidasi ulang."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9aa6b2;")
+        layout.addWidget(hint)
+
+        self.editor = QTextEdit()
+        self.editor.setPlainText(initial_text)
+        layout.addWidget(self.editor, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+
+class TimestampTab(QWidget):
+    """Tab 1: JIMAT TIMESTAMP — Universal Extraction, Validation, and Repair."""
+
+    segments_changed = Signal(object, object)  # list[TimestampSegment], ValidationResult
+    proceed_to_jimat310_requested = Signal()
+    save_manifest_requested = Signal()
+    script_text_changed = Signal(str)
+    file_dropped = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.segments: list[TimestampSegment] = []
+        self.outro_text: str = ""
+        self.detected_format: str = "-"
+        self.video_duration_sec: float | None = None
+        self.take_sec: float = 3.0
+        self.skip_sec: float = 10.0
+        self.default_assets_dir: str = ""
+        self.validation = ValidationResult(False, [], [], "Belum diekstrak.")
+        self._updating_table = False
+        self._undo_stack: list[list[dict]] = []
+        self.setAcceptDrops(True)
+        self._build_ui()
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(10)
+
+        # Toolbar
+        toolbar = QFrame()
+        toolbar.setObjectName("Panel")
+        tl = QVBoxLayout(toolbar)
+        row1 = QHBoxLayout()
+        self.extract_btn = QPushButton("⚡ Ekstrak Otomatis")
+        self.extract_btn.clicked.connect(self.extract_from_current_script)
+        row1.addWidget(self.extract_btn)
+
+        self.import_btn = QPushButton("📋 Import / Paste AI")
+        self.import_btn.clicked.connect(self.import_claude_gpt)
+        row1.addWidget(self.import_btn)
+
+        self.include_gaps_chk = QCheckBox('Sertakan klip "Keluarin visual/dialognya" (UTUH)')
+        self.include_gaps_chk.setChecked(True)
+        self.include_gaps_chk.toggled.connect(self._on_include_gaps_toggled)
+        row1.addWidget(self.include_gaps_chk)
+        row1.addStretch()
+
+        self.undo_btn = QPushButton("↩ Undo")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo_last)
+        row1.addWidget(self.undo_btn)
+
+        self.autofix_btn = QPushButton("✨ Auto-Perbaiki")
+        self.autofix_btn.clicked.connect(self.run_auto_fix)
+        row1.addWidget(self.autofix_btn)
+
+        self.bulk_edit_btn = QPushButton("✏ Perbaiki Massal")
+        self.bulk_edit_btn.clicked.connect(self.open_bulk_editor)
+        row1.addWidget(self.bulk_edit_btn)
+
+        self.validate_btn = QPushButton("✅ Validasi")
+        self.validate_btn.clicked.connect(self.revalidate)
+        row1.addWidget(self.validate_btn)
+
+        self.export_btn = QPushButton("📤 Export")
+        self.export_btn.clicked.connect(self.export_timestamps)
+        row1.addWidget(self.export_btn)
+
+        self.save_btn = QPushButton("💾 Simpan")
+        self.save_btn.clicked.connect(self.save_manifest_requested.emit)
+        row1.addWidget(self.save_btn)
+        tl.addLayout(row1)
+        root.addWidget(toolbar)
+
+        # Validation Gate Banner ("Timestamp Valid?")
+        self.banner = QFrame()
+        self.banner.setObjectName("ValidationBanner")
+        bl = QVBoxLayout(self.banner)
+        bl.setSpacing(6)
+        btop = QHBoxLayout()
+        self.banner_title = QLabel("⏳ MENUNGGU EKSTRAKSI TIMESTAMP")
+        self.banner_title.setStyleSheet("font-size:15px; font-weight:800;")
+        btop.addWidget(self.banner_title, 1)
+
+        self.format_badge = QLabel("Format: -")
+        self.format_badge.setStyleSheet(
+            "background:#1e2630; border:1px solid #35414d; border-radius:6px; padding:4px 8px; color:#b8c4d0;"
+        )
+        btop.addWidget(self.format_badge)
+
+        self.proceed_btn = QPushButton("➡ Lanjut ke JIMAT 310")
+        self.proceed_btn.clicked.connect(self.proceed_to_jimat310_requested.emit)
+        btop.addWidget(self.proceed_btn)
+        bl.addLayout(btop)
+
+        self.issue_list = QListWidget()
+        self.issue_list.setMaximumHeight(95)
+        self.issue_list.itemClicked.connect(self._on_issue_clicked)
+        self.issue_list.hide()
+        bl.addWidget(self.issue_list)
+        root.addWidget(self.banner)
+
+        # Splitter: Editable Timestamp Table + Raw Script Viewer/Editor
+        splitter = QSplitter(Qt.Vertical)
+
+        table_panel = QFrame()
+        table_panel.setObjectName("Panel")
+        tpl = QVBoxLayout(table_panel)
+        t_head = QHBoxLayout()
+        t_head.addWidget(QLabel("📋 DAFTAR SEGMEN (Drag & drop file ke jendela ini, atau edit sel langsung)"))
+        t_head.addStretch()
+
+        self.filter_input = QLineEdit()
+        self.filter_input.setPlaceholderText("🔍 Cari Part / Timestamp / Catatan...")
+        self.filter_input.setMaximumWidth(260)
+        self.filter_input.textChanged.connect(self._apply_filter)
+        t_head.addWidget(self.filter_input)
+
+        add_btn = QPushButton("➕ Tambah")
+        add_btn.clicked.connect(self.add_row)
+        t_head.addWidget(add_btn)
+        del_btn = QPushButton("🗑 Hapus")
+        del_btn.clicked.connect(self.delete_selected_row)
+        t_head.addWidget(del_btn)
+        tpl.addLayout(t_head)
+
+        self.table = QTableWidget(0, 10)
+        self.table.setHorizontalHeaderLabels([
+            "Aktif", "Part / File", "Tipe", "Start", "End",
+            "Durasi", "Mode", "Est. Klip", "Catatan Editor", "Status",
+        ])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(False)
+        hdr = self.table.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(7, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(8, QHeaderView.Stretch)
+        hdr.setSectionResizeMode(9, QHeaderView.ResizeToContents)
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        tpl.addWidget(self.table, 1)
+        splitter.addWidget(table_panel)
+
+        script_panel = QFrame()
+        script_panel.setObjectName("Panel")
+        spl = QVBoxLayout(script_panel)
+        s_head = QHBoxLayout()
+        s_head.addWidget(QLabel("📝 SKRIP / DATA SUMBER (Auto-load dari 01_INPUT\\skrip, drag-drop, atau paste AI di sini)"))
+        s_head.addStretch()
+        self.script_stats = QLabel("0 karakter")
+        self.script_stats.setStyleSheet("color:#8f9aa6;")
+        s_head.addWidget(self.script_stats)
+        spl.addLayout(s_head)
+
+        self.raw_script_edit = QTextEdit()
+        self.raw_script_edit.setPlaceholderText(
+            "Skrip/timestamp dari 01_INPUT\\skrip (Word, PDF, Excel, CSV, SRT, JSON, YAML, TXT, dll.) otomatis dimuat di sini, "
+            "atau paste output Claude/ChatGPT/Gemini apa pun lalu klik Ekstrak Otomatis."
+        )
+        self.raw_script_edit.textChanged.connect(self._on_raw_script_edited)
+        spl.addWidget(self.raw_script_edit, 1)
+        splitter.addWidget(script_panel)
+
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        root.addWidget(splitter, 1)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        urls = event.mimeData().urls()
+        if urls:
+            local_path = urls[0].toLocalFile()
+            if local_path:
+                self.file_dropped.emit(local_path)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def _push_undo(self):
+        snapshot = [s.to_dict() for s in self.segments]
+        self._undo_stack.append(snapshot)
+        if len(self._undo_stack) > 30:
+            self._undo_stack.pop(0)
+        self.undo_btn.setEnabled(True)
+
+    def undo_last(self):
+        if not self._undo_stack:
+            return
+        snap = self._undo_stack.pop()
+        self.segments = [TimestampSegment.from_dict(d) for d in snap]
+        self.undo_btn.setEnabled(len(self._undo_stack) > 0)
+        self.revalidate()
+
+    def set_video_context(self, duration_sec: float | None, take_sec: float = 3.0, skip_sec: float = 10.0):
+        self.video_duration_sec = duration_sec
+        self.take_sec = float(take_sec)
+        self.skip_sec = float(skip_sec)
+        self.revalidate()
+
+    def set_script_text(self, text: str, auto_extract: bool = True, source_format: str = ""):
+        self.raw_script_edit.blockSignals(True)
+        self.raw_script_edit.setPlainText(text or "")
+        self.raw_script_edit.blockSignals(False)
+        self.script_stats.setText(f"{len(text or ''):,} karakter")
+        if source_format:
+            self.detected_format = source_format
+            self.format_badge.setText(f"Format: {source_format}")
+        if auto_extract and str(text or "").strip():
+            self.extract_from_current_script(source_format=source_format)
+
+    def get_script_text(self) -> str:
+        return self.raw_script_edit.toPlainText()
+
+    def load_segments(
+        self,
+        segments: list[TimestampSegment],
+        outro_text: str = "",
+        include_visual_gaps: bool | None = None,
+        detected_format: str = "MANIFEST",
+    ):
+        if include_visual_gaps is not None:
+            self.include_gaps_chk.blockSignals(True)
+            self.include_gaps_chk.setChecked(bool(include_visual_gaps))
+            self.include_gaps_chk.blockSignals(False)
+        self.segments = list(segments)
+        self.outro_text = outro_text or ""
+        self.detected_format = detected_format
+        self.format_badge.setText(f"Format: {detected_format}")
+        self.revalidate()
+
+    def _on_raw_script_edited(self):
+        txt = self.raw_script_edit.toPlainText()
+        self.script_stats.setText(f"{len(txt):,} karakter")
+        self.script_text_changed.emit(txt)
+
+    def _on_include_gaps_toggled(self, _checked: bool):
+        if self.raw_script_edit.toPlainText().strip():
+            self.extract_from_current_script()
+
+    def extract_from_current_script(self, _checked=False, source_format: str = ""):
+        raw = self.raw_script_edit.toPlainText()
+        if not raw.strip():
+            QMessageBox.information(
+                self, "Skrip Kosong", "Tempel skrip/timestamp terlebih dahulu atau pilih file dari 01_INPUT\\skrip."
+            )
+            return
+        if self.segments:
+            self._push_undo()
+        ext_res = extract_timestamps_auto(
+            raw_text=raw,
+            source_format=source_format,
+            existing_segments=None,
+            include_visual_gaps=self.include_gaps_chk.isChecked(),
+        )
+        self.segments = ext_res.segments
+        self.outro_text = ext_res.outro_text
+        self.detected_format = ext_res.detected_format
+        self.format_badge.setText(f"Format: {self.detected_format}")
+        self.revalidate()
+
+    def import_claude_gpt(self):
+        dlg = ClaudeImportDialog(default_dir=self.default_assets_dir, parent=self)
+        if dlg.exec():
+            raw = dlg.editor.toPlainText().strip()
+            if not raw:
+                return
+            existing = self.segments if dlg.merge_existing.isChecked() else None
+            ext_res = extract_timestamps_auto(
+                raw_text=raw,
+                source_format=dlg.detected_format,
+                existing_segments=existing,
+                include_visual_gaps=self.include_gaps_chk.isChecked(),
+            )
+            if not ext_res.segments:
+                QMessageBox.warning(
+                    self,
+                    "Tidak Ada Timestamp",
+                    "Tidak ditemukan data timestamp yang dikenali dari teks/file yang dimasukkan.",
+                )
+                return
+            if self.segments:
+                self._push_undo()
+            self.segments = ext_res.segments
+            if ext_res.outro_text:
+                self.outro_text = ext_res.outro_text
+            self.detected_format = ext_res.detected_format
+            self.format_badge.setText(f"Format: {self.detected_format}")
+            self.revalidate()
+
+    def run_auto_fix(self):
+        if not self.segments:
+            return
+        self._push_undo()
+        self.segments = auto_fix_segments(self.segments, video_duration_sec=self.video_duration_sec)
+        self.revalidate()
+
+    def open_bulk_editor(self):
+        dlg = BulkTimestampEditDialog(format_manifest_txt(self.segments), parent=self)
+        if dlg.exec():
+            parsed = parse_manifest_txt(dlg.editor.toPlainText(), existing_segments=self.segments)
+            if not parsed:
+                QMessageBox.warning(self, "Format Kosong", "Tidak ada baris timestamp valid yang terbaca.")
+                return
+            self._push_undo()
+            self.segments = parsed
+            self.revalidate()
+
+    def export_timestamps(self):
+        if not self.segments:
+            QMessageBox.information(self, "Belum Ada Data", "Ekstrak timestamp terlebih dahulu sebelum export.")
+            return
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Timestamp",
+            "timestamps_export.srt",
+            "SubRip Subtitle (*.srt);;CSV Excel (*.csv);;JSON (*.json);;Manifest Text (*.txt)",
+        )
+        if not path:
+            return
+        ext = Path(path).suffix.lower()
+        if ext == ".srt" or "srt" in selected_filter.lower() and not ext:
+            Path(path).write_text(export_segments_srt(self.segments), encoding="utf-8")
+        elif ext == ".csv" or "csv" in selected_filter.lower() and not ext:
+            Path(path).write_text(export_segments_csv(self.segments), encoding="utf-8-sig")
+        elif ext == ".json" or "json" in selected_filter.lower() and not ext:
+            payload = [s.to_dict() for s in self.segments]
+            Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        else:
+            Path(path).write_text(format_manifest_txt(self.segments), encoding="utf-8")
+        QMessageBox.information(self, "Export Berhasil", f"Timestamp diekspor ke:\n{path}")
+
+    def add_row(self):
+        self._push_undo()
+        next_num = max((s.part_number for s in self.segments), default=0) + 1
+        self.segments.append(
+            TimestampSegment(
+                part_number=next_num,
+                kind="narration",
+                cut_mode="310",
+                start="00:00:00",
+                end="00:00:10",
+                enabled=True,
+                text="",
+                editor_note="",
+            )
+        )
+        self.revalidate()
+
+    def delete_selected_row(self):
+        row = self.table.currentRow()
+        if 0 <= row < len(self.segments):
+            self._push_undo()
+            self.segments.pop(row)
+            self.revalidate()
+
+    def revalidate(self):
+        self.validation = validate_segments(
+            self.segments,
+            video_duration_sec=self.video_duration_sec,
+            take_sec=self.take_sec,
+            skip_sec=self.skip_sec,
+        )
+        self._populate_table()
+        self._apply_filter()
+        self._update_banner()
+        self.segments_changed.emit(self.segments, self.validation)
+
+    def _apply_filter(self):
+        query = self.filter_input.text().strip().lower() if hasattr(self, "filter_input") else ""
+        for row, seg in enumerate(self.segments):
+            if not query:
+                self.table.setRowHidden(row, False)
+                continue
+            hay = f"{seg.file_stem} {seg.start} {seg.end} {seg.editor_note} {seg.kind} {seg.cut_mode}".lower()
+            self.table.setRowHidden(row, query not in hay)
+
+    def _update_banner(self):
+        res = self.validation
+        self.issue_list.clear()
+        if not self.segments:
+            self.banner.setStyleSheet(
+                "QFrame#ValidationBanner { background:#1b222b; border:1px solid #35414d; border-radius:10px; padding:6px; }"
+            )
+            self.banner_title.setText("⏳ BELUM ADA SEGMEN — Klik 'Ekstrak Otomatis', 'Import AI', atau drag & drop file")
+            self.proceed_btn.setEnabled(False)
+            self.issue_list.hide()
+            return
+
+        if res.is_valid:
+            self.banner.setStyleSheet(
+                "QFrame#ValidationBanner { background:#132a1d; border:1px solid #2b7a4b; border-radius:10px; padding:6px; }"
+            )
+            self.banner_title.setText(f"✓ {res.summary}")
+            self.proceed_btn.setEnabled(True)
+        else:
+            self.banner.setStyleSheet(
+                "QFrame#ValidationBanner { background:#2e1619; border:1px solid #a83c47; border-radius:10px; padding:6px; }"
+            )
+            self.banner_title.setText(f"✕ {res.summary}")
+            self.proceed_btn.setEnabled(False)
+
+        issues = list(res.errors) + list(res.warnings)
+        if issues:
+            for iss in issues:
+                prefix = "❌ ERROR" if iss.severity == "error" else "⚠ INFO"
+                item = QListWidgetItem(f"{prefix}: {iss.message}")
+                item.setData(Qt.UserRole, iss.segment_index)
+                if iss.severity == "error":
+                    item.setForeground(QColor("#ff9aa2"))
+                else:
+                    item.setForeground(QColor("#ffd180"))
+                self.issue_list.addItem(item)
+            self.issue_list.show()
+        else:
+            self.issue_list.hide()
+
+    def _on_issue_clicked(self, item: QListWidgetItem):
+        idx = item.data(Qt.UserRole)
+        if isinstance(idx, int) and 0 <= idx < self.table.rowCount():
+            self.table.setRowHidden(idx, False)
+            self.table.selectRow(idx)
+            self.table.scrollToItem(self.table.item(idx, 3))
+
+    def _populate_table(self):
+        self._updating_table = True
+        try:
+            err_rows = {e.segment_index for e in self.validation.errors}
+            warn_rows = {w.segment_index for w in self.validation.warnings}
+
+            self.table.setRowCount(len(self.segments))
+            for row, seg in enumerate(self.segments):
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk_item.setCheckState(Qt.Checked if seg.enabled else Qt.Unchecked)
+                self.table.setItem(row, 0, chk_item)
+
+                stem_item = QTableWidgetItem(seg.file_stem)
+                stem_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.table.setItem(row, 1, stem_item)
+
+                tipe_txt = "Visual/Dialog" if seg.kind == "visual_gap" else "Narasi"
+                tipe_item = QTableWidgetItem(tipe_txt)
+                tipe_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.table.setItem(row, 2, tipe_item)
+
+                self.table.setItem(row, 3, QTableWidgetItem(seg.start))
+                self.table.setItem(row, 4, QTableWidgetItem(seg.end))
+
+                dur_txt = format_seconds(seg.duration_seconds) if seg.duration_seconds > 0 else "-"
+                dur_item = QTableWidgetItem(dur_txt)
+                dur_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.table.setItem(row, 5, dur_item)
+
+                mode_cb = QComboBox()
+                mode_cb.addItem("3/10", "310")
+                mode_cb.addItem("UTUH", "full")
+                mode_cb.setCurrentIndex(1 if seg.cut_mode == "full" else 0)
+                mode_cb.currentIndexChanged.connect(lambda _idx, r=row, cb=mode_cb: self._on_mode_changed(r, cb))
+                self.table.setCellWidget(row, 6, mode_cb)
+
+                est = seg.estimated_clip_seconds(take_sec=self.take_sec, skip_sec=self.skip_sec)
+                est_item = QTableWidgetItem(f"~{est:.1f}s" if est > 0 else "-")
+                est_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                self.table.setItem(row, 7, est_item)
+
+                self.table.setItem(row, 8, QTableWidgetItem(seg.editor_note))
+
+                if not seg.enabled:
+                    st_txt = "Nonaktif"
+                    st_color = QColor("#8f9aa6")
+                elif row in err_rows:
+                    st_txt = "✕ ERROR"
+                    st_color = QColor("#ff7b89")
+                elif row in warn_rows:
+                    st_txt = "⚠ CEK"
+                    st_color = QColor("#ffd180")
+                else:
+                    st_txt = "✓ OK"
+                    st_color = QColor("#6de39e")
+                st_item = QTableWidgetItem(st_txt)
+                st_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                st_item.setForeground(st_color)
+                self.table.setItem(row, 9, st_item)
+
+                if seg.kind == "visual_gap":
+                    bg = QColor("#18222e")
+                    for c in (0, 1, 2, 3, 4, 5, 7, 8, 9):
+                        it = self.table.item(row, c)
+                        if it:
+                            it.setBackground(bg)
+        finally:
+            self._updating_table = False
+
+    def _on_mode_changed(self, row: int, combo: QComboBox):
+        if self._updating_table or not (0 <= row < len(self.segments)):
+            return
+        self._push_undo()
+        self.segments[row].cut_mode = combo.currentData()
+        self.revalidate()
+
+    def _on_table_item_changed(self, item: QTableWidgetItem):
+        if self._updating_table:
+            return
+        row = item.row()
+        col = item.column()
+        if not (0 <= row < len(self.segments)):
+            return
+        self._push_undo()
+        seg = self.segments[row]
+        if col == 0:
+            seg.enabled = item.checkState() == Qt.Checked
+        elif col == 3:
+            seg.start = item.text().strip()
+        elif col == 4:
+            seg.end = item.text().strip()
+        elif col == 8:
+            seg.editor_note = item.text().strip()
+        else:
+            return
+        self.revalidate()

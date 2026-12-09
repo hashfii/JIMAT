@@ -1,0 +1,5 @@
+voxcpm
+PySide6>=6.7
+soundfile>=0.12
+numpy>=1.26
+librosa>=0.10.2

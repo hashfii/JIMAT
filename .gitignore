@@ -1,0 +1,35 @@
+# Python & Virtual Environment
+app/.venv/
+.venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Generated Outputs & Temp Projects
+02_OUTPUT_CAPCUT/*
+!02_OUTPUT_CAPCUT/.gitkeep
+app/outputs/
+*_project.json
+jimat_studio_project.json
+jimat_bunsin_project.json
+
+# User Working Media & Script Assets (prevents committing multi-GB files)
+01_INPUT/video/*
+!01_INPUT/video/.gitkeep
+01_INPUT/skrip/*
+!01_INPUT/skrip/.gitkeep
+01_INPUT/voice_ref/*
+!01_INPUT/voice_ref/_TARUH_VOICE_REFERENCE_WAV_DI_SINI.txt
+
+# Local FFmpeg binaries if placed in tools/
+tools/
+
+# Fallback media & Office lock files
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.wav
+~$*
+Thumbs.db
+.DS_Store

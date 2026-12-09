@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="420" viewBox="0 0 420 420">
+  <defs>
+    <filter id="glow"><feGaussianBlur stdDeviation="5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <rect width="420" height="420" rx="54" fill="#101317"/>
+  <circle cx="210" cy="210" r="170" fill="none" stroke="#4b82d8" stroke-width="5" opacity=".35"/>
+  <circle cx="210" cy="210" r="148" fill="none" stroke="#8aa8d8" stroke-width="2" opacity=".25" stroke-dasharray="8 10"/>
+  <g fill="none" stroke="#dce7f5" stroke-width="13" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)">
+    <!-- stylized crossed ninja hand-seal silhouette -->
+    <path d="M154 294 L145 221 L128 169 Q123 151 135 144 Q147 137 157 151 L177 184 L170 112 Q168 93 181 88 Q195 83 201 101 L210 167 L213 96 Q214 76 228 76 Q243 77 243 96 L242 170 L251 113 Q254 94 268 96 Q282 99 279 118 L269 191 L286 151 Q293 135 307 140 Q320 145 315 162 L292 231 Q286 250 274 267 L255 294 Z"/>
+    <path d="M266 294 L282 252 L303 218 L323 181 Q331 166 344 172 Q357 178 352 195 L336 242 L365 213 Q376 201 388 211 Q399 221 389 234 L353 278 Q343 290 331 304"/>
+    <path d="M154 294 Q184 314 211 314 Q239 314 266 294"/>
+  </g>
+  <path d="M108 337 Q210 370 312 337" fill="none" stroke="#4b82d8" stroke-width="4" opacity=".55"/>
+  <text x="210" y="355" text-anchor="middle" fill="#8f9aa6" font-family="Arial, sans-serif" font-size="15" letter-spacing="4">JIMAT BUNSIN</text>
+</svg>
