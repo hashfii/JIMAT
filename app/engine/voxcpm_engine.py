@@ -25,7 +25,7 @@ class VoxCPMEngine:
     MIN_DURATION_RATIO = 0.58
     RETRIES = 4
 
-    def __init__(self, model_id="openbmb/VoxCPM2", device="cuda"):
+    def __init__(self, model_id="openbmb/VoxCPM2", device=None):
         self.model_id = model_id
         self.device = device
         self.model = None
@@ -42,19 +42,25 @@ class VoxCPMEngine:
         }
 
     def load(self):
+        target_device = self.device
         try:
             import torch
-            if torch.cuda.is_available():
+            has_cuda = bool(torch.cuda.is_available())
+            if target_device is None:
+                target_device = "cuda" if has_cuda else "cpu"
+            if target_device == "cuda" and has_cuda:
                 torch.backends.cuda.matmul.allow_tf32 = True
                 torch.backends.cudnn.benchmark = True
         except Exception:
-            pass
+            if target_device is None:
+                target_device = "cpu"
+        self.device = target_device
 
         from voxcpm import VoxCPM
         self.model = VoxCPM.from_pretrained(
             self.model_id,
             load_denoiser=False,
-            device=self.device,
+            device=target_device,
         )
         return self.model
 

@@ -48,6 +48,17 @@ def _find_binary(name: str) -> str | None:
         APP_ROOT / "tools" / exe,
         APP_ROOT / "ffmpeg" / "bin" / exe,
     ]
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            winget_root = Path(local_app) / "Microsoft" / "WinGet"
+            candidates.append(winget_root / "Links" / exe)
+            pkg_root = winget_root / "Packages"
+            if pkg_root.is_dir():
+                for pkg_dir in sorted(pkg_root.glob("Gyan.FFmpeg*")):
+                    for match in pkg_dir.rglob(exe):
+                        if match.is_file():
+                            return str(match)
     for cand in candidates:
         if cand.is_file():
             return str(cand)

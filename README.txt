@@ -65,6 +65,7 @@ JIMAT\
   docs\
     alur-diagram-final.png               <-- Diagram alur kerja
   START_JIMAT_STUDIO.bat                 <-- KLIK 2x INI UNTUK BUKA APLIKASI GUI TERPADU
+  Setup.bat                              <-- KLIK 2x INI SEKALI DI AWAL UNTUK INSTALL OTOMATIS
   JIMATTIMESTAMP.bat                     <-- Alternatif CLI: Ekstraksi & Validasi Timestamp
   JIMAT310.bat                           <-- Alternatif CLI: Potong Video Dual-Mode
   README.md                              <-- Panduan ini (format Markdown)
@@ -76,33 +77,34 @@ biasakan menaruh di 01_INPUT\video\, 01_INPUT\skrip\, dan 01_INPUT\voice_ref\.
 
 
 ================================================================================
-2. PERSYARATAN SISTEM & INSTALASI AWAL
+2. PERSYARATAN SISTEM & INSTALASI AWAL (1-KLIK OTOMATIS)
 ================================================================================
 
-A. Kebutuhan Sistem:
-- OS      : Windows 10 / 11 64-bit
-- Python  : Versi 3.10, 3.11, atau 3.12 (64-bit) terpasang dengan py launcher
-            (wajib untuk Voice Over PySide6 + PyTorch CUDA + VoxCPM2).
-- GPU     : NVIDIA GPU dengan dukungan CUDA (sangat disarankan untuk VoxCPM2).
-- FFmpeg  : ffmpeg.exe & ffprobe.exe wajib ada untuk memotong video di JIMAT 310.
+A. Instalasi Mudah untuk Pemula (Direkomendasikan):
+Anda TIDAK perlu install Python, FFmpeg, atau library secara manual. Cukup:
+1) Pastikan internet aktif (unduhan awal +/- 3-4 GB untuk PyTorch, Qt, & AI).
+2) Klik 2x file: Setup.bat di folder utama (JIMAT\).
+3) Setup.bat akan otomatis menjalankan 6 langkah berikut:
+   - Memeriksa & memasang Python 3.12 (64-bit) via winget / python.org.
+   - Memeriksa & memasang FFmpeg & FFprobe Latest (winget / tools\ffmpeg\bin\).
+   - Membuat app\.venv dengan pip & wheel terbaru serta setuptools kompatibel.
+   - Mendeteksi GPU otomatis: NVIDIA CUDA (cu132 -> cu130 -> cu128 -> cpu) atau
+     mode CPU jika komputer memakai GPU non-NVIDIA.
+   - Memasang & memperbarui seluruh library dari app\requirements.txt.
+   - Menjalankan verifikasi akhir dan menawarkan langsung buka aplikasi.
+(Untuk cek kesiapan PC tanpa mengubah apa pun, jalankan: Setup.bat --check)
 
-B. Cara Pasang FFmpeg (Jika Belum Ada):
-Pilih salah satu cara berikut:
-1) Via Winget (paling cepat) di Command Prompt / PowerShell:
-   winget install Gyan.FFmpeg
-   Lalu tutup dan buka ulang terminal/aplikasi agar masuk ke PATH.
-2) Manual (tanpa ubah PATH):
-   Download build FFmpeg Windows, lalu taruh ffmpeg.exe dan ffprobe.exe di:
-   JIMAT\tools\ffmpeg\bin\
-   (aplikasi otomatis mendeteksi folder ini).
+B. Kebijakan Versi Dependency (LTS Latest / Latest Stable):
+- Python      : 3.12 (64-bit) (syarat librosa 1.0+ & wheel Windows VoxCPM2)
+- GUI         : PySide6 6.12 LTS Latest (Qt 6.12 LTS)
+- Torch Stack : PyTorch 2.15+ + TorchAudio 2.11+ + TorchCodec Latest
+- TTS & Audio : VoxCPM2 2.0+, librosa 1.0+, soundfile 0.14+, NumPy 2.5+
+- Dokumen     : pypdf 7.3+, openpyxl 3.1+, PyYAML 6.0+
+- Video       : FFmpeg 9.1+ (Latest Stable)
 
-C. Setup Environment Aplikasi (Cukup Sekali di Awal):
-1) Pastikan Python 3.10 / 3.11 / 3.12 64-bit sudah terpasang.
-2) Klik 2x file: app\SETUP_ENV.bat
-   (atau langsung klik 2x START_JIMAT_STUDIO.bat; jika .venv belum ada, setup
-   akan berjalan otomatis).
-3) Tunggu proses pembuatan .venv, instalasi PyTorch CUDA (cu128), PySide6,
-   voxcpm, dan seluruh dependency selesai.
+C. FFmpeg Manual (Hanya Jika Tanpa Internet Saat Setup):
+Taruh ffmpeg.exe dan ffprobe.exe secara manual di:
+JIMAT\tools\ffmpeg\bin\ (aplikasi otomatis mendeteksi folder ini & WinGet).
 
 
 ================================================================================
@@ -242,11 +244,12 @@ LANGKAH 6 - EDITING FINAL DI CAPCUT
 ================================================================================
 
 - "ffmpeg tidak ditemukan di PATH":
-  Install FFmpeg (winget install Gyan.FFmpeg) lalu buka ulang aplikasi, atau
-  taruh ffmpeg.exe & ffprobe.exe ke JIMAT\tools\ffmpeg\bin\.
+  Jalankan Setup.bat (otomatis memasang FFmpeg via WinGet atau portable ke
+  JIMAT\tools\ffmpeg\bin\), atau taruh ffmpeg.exe & ffprobe.exe di sana manual.
 
 - Voice Over gagal start / error PySide6 atau Torch:
-  Pastikan Python 3.10-3.12 64-bit terpasang, lalu jalankan app\SETUP_ENV.bat.
+  Jalankan Setup.bat di folder utama JIMAT\ untuk memperbaiki Python 3.12,
+  app\.venv, PyTorch, dan library (gunakan Setup.bat --check untuk diagnosa).
 
 - Video terpotong gagal validasi / overlap:
   Buka Tab 1 (JIMAT TIMESTAMP), klik error pada daftar untuk mengecek baris,
@@ -256,6 +259,21 @@ LANGKAH 6 - EDITING FINAL DI CAPCUT
 ================================================================================
 7. UPDATE LOGS
 ================================================================================
+
+[v4.3] - 2026-12-10
+- Installer 1-Klik untuk Pemula (Setup.bat):
+  Menambahkan Setup.bat di folder root agar pengguna awam cukup klik 2x untuk
+  memasang Python 3.12 (64-bit), FFmpeg & FFprobe (Latest Stable), app\.venv,
+  PyTorch (auto-deteksi NVIDIA CUDA cu132/cu130/cu128 dengan fallback CPU), dan
+  seluruh library Python, lengkap dengan verifikasi akhir + mode --check.
+- Upgrade Dependency ke LTS Latest / Latest Stable (app\requirements.txt):
+  PySide6 6.12 LTS (>=6.12.1,<6.13), VoxCPM2 (>=2.0.3), soundfile (>=0.14.0),
+  NumPy (>=2.5.5,<3), librosa (>=1.0.1), pypdf (>=7.3.1), openpyxl (>=3.1.5),
+  PyYAML (>=6.0.4), pip/wheel latest, serta setuptools>=77.0.3,<82.
+- Penyelarasan & Fallback:
+  Menyelaraskan app\SETUP_ENV.bat & app\RUN_APP.bat (menjaga Torch CUDA saat
+  perbaikan package), menambah fallback CPU otomatis di engine\voxcpm_engine.py,
+  serta deteksi FFmpeg dari folder WinGet di core\video_cutter.py.
 
 [v4.2] - 2026-12-10
 - JIMAT TIMESTAMP Universal (Semua Format File & AI):

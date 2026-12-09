@@ -1,5 +1,26 @@
-voxcpm
-PySide6>=6.7
-soundfile>=0.12
-numpy>=1.26
-librosa>=0.10.2
+# ==============================================================================
+# JIMAT STUDIO V4 - Python Dependencies (LTS Latest / Latest Stable)
+# ==============================================================================
+# Target Python : 3.12 (64-bit) — wajib >=3.12 untuk librosa 1.x & numpy 2.5+,
+#                 serta <=3.12 agar wheel Windows VoxCPM2 (editdistance/funasr)
+#                 terpasang tanpa perlu Microsoft Visual C++ Build Tools.
+# Catatan       : torch, torchaudio, dan torchcodec dipasang otomatis oleh
+#                 Setup.bat sesuai deteksi GPU (CUDA cu132/cu130/cu128 atau CPU)
+#                 sebelum memasang daftar di bawah ini.
+# ==============================================================================
+
+# GUI Framework — Qt 6.12 LTS Latest (dukungan LTS resmi hingga Sept 2031)
+PySide6>=6.12.1,<6.13
+
+# TTS Engine (VoxCPM2) — Latest Stable
+voxcpm>=2.0.3
+
+# Audio & Signal Processing — Latest Stable
+soundfile>=0.14.0
+numpy>=2.5.5,<3
+librosa>=1.0.1
+
+# Universal Document Readers (PDF terkompresi, Excel, YAML) — Latest Stable
+pypdf>=7.3.1
+openpyxl>=3.1.5
+PyYAML>=6.0.4
