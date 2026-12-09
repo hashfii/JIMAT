@@ -43,6 +43,7 @@ REM ============================================================================
 REM [1/6] PYTHON 3.12 (64-BIT)
 REM ============================================================================
 echo [1/6] Memeriksa Python 3.12 ^(64-bit^)...
+echo   [INFO] VoxCPM2 mewajibkan Python 3.12 ^(side-by-side aman dengan Python 3.14/3.15^).
 call :detect_python312
 if defined PY312_EXE (
     echo   [OK] Python 3.12 terdeteksi: %PY312_VER%
@@ -59,16 +60,17 @@ if "%DRY_RUN%"=="1" (
 
 echo   [INFO] Python 3.12 ^(64-bit^) belum ditemukan. Memulai instalasi otomatis...
 where winget >nul 2>&1
-if not errorlevel 1 (
-    echo   [..] Menginstall Python 3.12 via winget...
-    winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-source-agreements
-    call :detect_python312
-    if defined PY312_EXE (
-        echo   [OK] Python 3.12 berhasil dipasang: %PY312_VER%
-        goto :step1_done
-    )
+if errorlevel 1 goto :install_python_direct
+echo   [..] Menginstall Python 3.12 via winget...
+winget install --id Python.Python.3.12 -e --accept-package-agreements --accept-source-agreements
+call :detect_python312
+if defined PY312_EXE (
+    echo   [OK] Python 3.12 berhasil dipasang: !PY312_VER!
+    echo        Lokasi: "!PY312_EXE!"
+    goto :step1_done
 )
 
+:install_python_direct
 echo   [..] Mengunduh installer resmi Python 3.12.10 ^(64-bit^)...
 set "PY_INST=%TEMP%\jimat_python312.exe"
 if exist "%PY_INST%" del /f /q "%PY_INST%" >nul 2>&1
@@ -81,7 +83,8 @@ if not errorlevel 1 if exist "%PY_INST%" (
 )
 
 if defined PY312_EXE (
-    echo   [OK] Python 3.12 berhasil dipasang: %PY312_VER%
+    echo   [OK] Python 3.12 berhasil dipasang: !PY312_VER!
+    echo        Lokasi: "!PY312_EXE!"
     goto :step1_done
 )
 
@@ -117,15 +120,16 @@ if "%DRY_RUN%"=="1" (
 
 echo   [INFO] FFmpeg belum ditemukan. Memulai instalasi otomatis...
 where winget >nul 2>&1
-if not errorlevel 1 (
-    echo   [..] Menginstall FFmpeg via winget ^(Gyan.FFmpeg^)...
-    winget install --id Gyan.FFmpeg -e --accept-package-agreements --accept-source-agreements
-    call :detect_ffmpeg
-    if defined FFMPEG_EXE if defined FFPROBE_EXE (
-        echo   [OK] FFmpeg berhasil dipasang: "%FFMPEG_EXE%"
-        goto :step2_ready
-    )
+if errorlevel 1 goto :install_ffmpeg_portable
+echo   [..] Menginstall FFmpeg via winget ^(Gyan.FFmpeg^)...
+winget install --id Gyan.FFmpeg -e --accept-package-agreements --accept-source-agreements
+call :detect_ffmpeg
+if defined FFMPEG_EXE if defined FFPROBE_EXE (
+    echo   [OK] FFmpeg berhasil dipasang: "!FFMPEG_EXE!"
+    goto :step2_ready
 )
+
+:install_ffmpeg_portable
 
 echo   [..] Mengunduh FFmpeg portable ^(gyan.dev release essentials^) ke tools\ffmpeg\bin\...
 set "FF_ZIP=%TEMP%\jimat_ffmpeg.zip"
@@ -161,15 +165,21 @@ REM ============================================================================
 echo [3/6] Menyiapkan Virtual Environment ^(app\.venv^)...
 set "VENV_STATE=MISSING"
 set "VENV_VER="
-if exist "%VENV_PY%" (
-    "%VENV_PY%" -c "import sys; assert sys.version_info[:2] == (3, 12) and sys.maxsize > 2**32" >nul 2>&1
-    if not errorlevel 1 (
-        set "VENV_STATE=OK"
-        for /f "usebackq delims=" %%V in (`"%VENV_PY%" -c "import sys; print('.'.join(map(str, sys.version_info[:3])))"`) do set "VENV_VER=%%V"
-    ) else (
-        set "VENV_STATE=WRONG_VER"
-    )
+if not exist "%VENV_PY%" goto :venv_checked
+"%VENV_PY%" -c "import sys; assert sys.version_info[:2] == (3, 12) and sys.maxsize > 2**32" >nul 2>&1
+if errorlevel 1 (
+    set "VENV_STATE=WRONG_VER"
+    goto :venv_checked
 )
+set "VENV_STATE=OK"
+set "VENV_VER_TMP=%TEMP%\jimat_venv_ver.txt"
+if exist "%VENV_VER_TMP%" del /f /q "%VENV_VER_TMP%" >nul 2>&1
+"%VENV_PY%" -c "import sys; print('.'.join(map(str, sys.version_info[:3])))" > "%VENV_VER_TMP%" 2>nul
+if exist "%VENV_VER_TMP%" (
+    set /p VENV_VER=<"%VENV_VER_TMP%"
+    del /f /q "%VENV_VER_TMP%" >nul 2>&1
+)
+:venv_checked
 
 if "%DRY_RUN%"=="1" (
     if "%VENV_STATE%"=="OK" echo   [OK] Virtual environment app\.venv sudah siap ^(Python %VENV_VER%^).
@@ -348,11 +358,18 @@ REM ============================================================================
 :detect_python312
 set "PY312_EXE="
 set "PY312_VER="
+set "PY_EXE_TMP=%TEMP%\jimat_pyexe.txt"
+set "PY_VER_TMP=%TEMP%\jimat_pyver.txt"
 
 where py >nul 2>&1
 if not errorlevel 1 (
-    for /f "usebackq delims=" %%P in (`py -3.12 -c "import sys; assert sys.maxsize > 2**32; print(sys.executable)" 2^>nul`) do (
-        if exist "%%~fP" set "PY312_EXE=%%~fP"
+    if exist "%PY_EXE_TMP%" del /f /q "%PY_EXE_TMP%" >nul 2>&1
+    py -3.12 -c "import sys; assert sys.maxsize > 2**32; print(sys.executable)" > "%PY_EXE_TMP%" 2>nul
+    if exist "%PY_EXE_TMP%" (
+        set "CAND_PY="
+        set /p CAND_PY=<"%PY_EXE_TMP%"
+        del /f /q "%PY_EXE_TMP%" >nul 2>&1
+        if defined CAND_PY if exist "!CAND_PY!" set "PY312_EXE=!CAND_PY!"
     )
 )
 if defined PY312_EXE goto :verify_py312
@@ -362,7 +379,7 @@ for %%K in (
     "HKLM\Software\Python\PythonCore\3.12\InstallPath"
 ) do (
     if not defined PY312_EXE (
-        for /f "tokens=2,*" %%A in ('reg query %%~K /v ExecutablePath 2^>nul') do (
+        for /f "tokens=2,*" %%A in ('reg query "%%~K" /v ExecutablePath 2^>nul') do (
             if exist "%%~fB" set "PY312_EXE=%%~fB"
         )
     )
@@ -380,14 +397,24 @@ if defined PY312_EXE goto :verify_py312
 
 where python >nul 2>&1
 if not errorlevel 1 (
-    for /f "usebackq delims=" %%P in (`python -c "import sys; assert sys.version_info[:2]==(3,12) and sys.maxsize>2**32; print(sys.executable)" 2^>nul`) do (
-        if exist "%%~fP" set "PY312_EXE=%%~fP"
+    if exist "%PY_EXE_TMP%" del /f /q "%PY_EXE_TMP%" >nul 2>&1
+    python -c "import sys; assert sys.version_info[:2]==(3,12) and sys.maxsize>2**32; print(sys.executable)" > "%PY_EXE_TMP%" 2>nul
+    if exist "%PY_EXE_TMP%" (
+        set "CAND_PY="
+        set /p CAND_PY=<"%PY_EXE_TMP%"
+        del /f /q "%PY_EXE_TMP%" >nul 2>&1
+        if defined CAND_PY if exist "!CAND_PY!" set "PY312_EXE=!CAND_PY!"
     )
 )
 
 :verify_py312
 if not defined PY312_EXE exit /b 1
-for /f "usebackq delims=" %%V in (`"%PY312_EXE%" -c "import sys; assert sys.version_info[:2]==(3,12) and sys.maxsize>2**32; print('.'.join(map(str, sys.version_info[:3])))" 2^>nul`) do set "PY312_VER=%%V"
+if exist "%PY_VER_TMP%" del /f /q "%PY_VER_TMP%" >nul 2>&1
+"%PY312_EXE%" -c "import sys; assert sys.version_info[:2]==(3,12) and sys.maxsize>2**32; print('.'.join(map(str, sys.version_info[:3])))" > "%PY_VER_TMP%" 2>nul
+if exist "%PY_VER_TMP%" (
+    set /p PY312_VER=<"%PY_VER_TMP%"
+    del /f /q "%PY_VER_TMP%" >nul 2>&1
+)
 if not defined PY312_VER (
     set "PY312_EXE="
     exit /b 1
