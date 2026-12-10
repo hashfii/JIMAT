@@ -260,6 +260,24 @@ LANGKAH 6 - EDITING FINAL DI CAPCUT
 7. UPDATE LOGS
 ================================================================================
 
+[v4.5] - 2026-12-10
+- Auto-Fit 3/10 >= Durasi VO (video_cutter.py & video_tab.py):
+  Otomatis mengecilkan jeda skip pada Part 3/10 yang videonya lebih pendek dari
+  VO agar langsung sinkron di CapCut (CLI: --auto-fit-vo).
+- Eksekusi Paralel 1-Klik ("Jalankan Video + VO"):
+  Memotong klip video dan men-generate audio VO secara bersamaan dari header.
+- Auto-Generate Subtitle CapCut (CAPCUT_SUBTITLES.srt):
+  Tombol "Export Subtitle .SRT" di Tab Output CapCut menghasilkan subtitle
+  kronologis siap drag ke CapCut dengan mempertimbangkan jeda [PAUSE:x].
+- Normalisasi Loudness -16 LUFS & Auto-Trim Hening VO:
+  Volume seluruh Part WAV diseragamkan ke standar EBU R128 -16 LUFS disertai
+  pemangkasan hening berlebih di awal/akhir audio.
+- Hardware Decode GPU (-hwaccel d3d11va / cuda), Test Suara (1 Kalimat),
+  Mini Audio Player bawaan di Tab Voice Over, Auto-Save Preferensi terakhir,
+  Clean Shutdown seluruh worker thread, Shortcut Keyboard (Ctrl+1..4, Ctrl+S,
+  Ctrl+Z, F5), Dialog Detail Error (Salin Pesan), dan pembersihan modul
+  legacy V3 (queue_manager.py & script_splitter.py).
+
 [v4.4] - 2026-12-10
 - Perbaikan Total Deadlock Pemotongan Video (core\video_cutter.py):
   Memperbaiki proses cutting yang stuck/macet dengan membaca stderr/stdout

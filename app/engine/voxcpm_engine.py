@@ -393,6 +393,39 @@ class VoxCPMEngine:
                 result = result * (0.98 / peak)
         return result.astype(np.float32, copy=False)
 
+    @staticmethod
+    def _trim_edge_silence(wav, sr, threshold_db: float = -42.0, pad_sec: float = 0.06):
+        """Trim excess leading/trailing silence while preserving a natural edge pad and fade."""
+        arr = np.asarray(wav, dtype=np.float32).squeeze()
+        min_keep = int(sr * 0.35)
+        if arr.size <= min_keep:
+            return arr
+        peak = float(np.max(np.abs(arr)))
+        if peak <= 1e-6:
+            return arr
+        thresh = peak * (10.0 ** (float(threshold_db) / 20.0))
+        win = max(1, int(sr * 0.010))
+        n_frames = arr.size // win
+        if n_frames <= 4:
+            return arr
+        frames = arr[: n_frames * win].reshape(n_frames, win)
+        rms = np.sqrt(np.mean(frames * frames, axis=1))
+        active = np.flatnonzero(rms >= thresh)
+        if active.size == 0:
+            return arr
+        pad = int(sr * max(0.01, float(pad_sec)))
+        start = max(0, int(active[0]) * win - pad)
+        end = min(arr.size, int(active[-1] + 1) * win + pad)
+        if end - start <= min_keep:
+            return arr
+        trimmed = arr[start:end].copy()
+        fade = min(int(sr * 0.008), trimmed.size // 6)
+        if fade > 1:
+            ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            trimmed[:fade] *= ramp
+            trimmed[-fade:] *= ramp[::-1]
+        return trimmed
+
     def generate(
         self,
         text,
@@ -406,6 +439,7 @@ class VoxCPMEngine:
         retry_badcase=True,
         retry_badcase_max_times=3,
         retry_badcase_ratio_threshold=6.0,
+        trim_silence=True,
         stop_event=None,
         progress_cb=None,
     ):
@@ -473,6 +507,8 @@ class VoxCPMEngine:
         wav = self._concat_audio(generated, sr)
         if not self._audio_is_valid(wav):
             raise ValueError("VoxCPM menghasilkan audio yang tidak valid (NaN/Inf/kosong).")
+        if trim_silence:
+            wav = self._trim_edge_silence(wav, sr)
 
         if output_wav:
             sf.write(output_wav, wav, sr)

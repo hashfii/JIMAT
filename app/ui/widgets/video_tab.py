@@ -22,17 +22,18 @@ from PySide6.QtWidgets import (
 
 from core.timestamp_engine import TimestampSegment, ValidationResult
 from core.video_cutter import (
+    compute_autofit_take_skip,
     cut_segment,
     detect_encoder_profile,
     find_ffmpeg,
     find_ffprobe,
     get_recommended_workers,
-    resolve_video_encoder,
 )
 from ui.motion import (
     PALETTE,
     AnimatedButton,
     AnimatedProgressBar,
+    ErrorDetailDialog,
     monospace_font,
 )
 
@@ -84,6 +85,10 @@ class VideoCutWorker(QObject):
         fast_copy_full: bool,
         workers: int,
         encoder: str,
+        auto_fit_vo: bool,
+        audio_dir: str,
+        vo_speed: float,
+        hwaccel_decode: bool,
         run_all: bool,
         single_segment: TimestampSegment | None = None,
         pause_event: threading.Event | None = None,
@@ -101,6 +106,10 @@ class VideoCutWorker(QObject):
         self.fast_copy_full = bool(fast_copy_full)
         self.workers = int(workers)
         self.encoder = str(encoder or "auto")
+        self.auto_fit_vo = bool(auto_fit_vo)
+        self.audio_dir = str(audio_dir or "")
+        self.vo_speed = float(vo_speed or 1.0)
+        self.hwaccel_decode = bool(hwaccel_decode)
         self.run_all = run_all
         self.single_segment = single_segment
         self.pause_event = pause_event or threading.Event()
@@ -138,6 +147,10 @@ class VideoCutWorker(QObject):
                 fast_copy_full=self.fast_copy_full,
                 workers=self.workers,
                 encoder=self.encoder,
+                auto_fit_vo=self.auto_fit_vo,
+                audio_dir=self.audio_dir,
+                vo_speed=self.vo_speed,
+                hwaccel_decode=self.hwaccel_decode,
                 pause_event=self.pause_event,
                 stop_event=self.stop_event,
                 progress_cb=lambda pct, s=seg: self.clip_progress.emit(s, pct),
@@ -188,6 +201,8 @@ class VideoTab(QWidget):
         self.validation = ValidationResult(False, [], [], "Belum divalidasi.")
         self.video_path: str = ""
         self.output_dir: str = ""
+        self.audio_dir: str = ""
+        self.vo_speed: float = 1.0
         self.paused = False
         self.worker_thread: QThread | None = None
         self.worker: VideoCutWorker | None = None
@@ -198,6 +213,7 @@ class VideoTab(QWidget):
         self.pause_event = threading.Event()
         self.stop_event = threading.Event()
         self._row_by_stem: dict[str, int] = {}
+        self._visible_segments: list[TimestampSegment] = []
         self._run_started_at: float | None = None
         self._run_done_count = 0
         self._run_target_count = 0
@@ -297,6 +313,19 @@ class VideoTab(QWidget):
         self.mute_310 = QCheckBox("Mute audio asli pada klip mode 3/10")
         self.mute_310.setChecked(False)
         row2.addWidget(self.mute_310)
+
+        self.auto_fit_vo = QCheckBox("Auto-Fit 3/10 >= durasi VO")
+        self.auto_fit_vo.setChecked(True)
+        self.auto_fit_vo.setToolTip(
+            "Kecilkan jeda skip secara otomatis pada Part 3/10 yang durasi videonya lebih pendek dari narasi VO."
+        )
+        self.auto_fit_vo.toggled.connect(lambda _v: self.refresh_table())
+        row2.addWidget(self.auto_fit_vo)
+
+        self.hwaccel_decode_chk = QCheckBox("HW Decode GPU")
+        self.hwaccel_decode_chk.setChecked(True)
+        self.hwaccel_decode_chk.setToolTip("Gunakan decode hardware GPU (-hwaccel d3d11va / cuda) dengan fallback CPU otomatis.")
+        row2.addWidget(self.hwaccel_decode_chk)
         row2.addStretch()
         sl.addLayout(row2)
         root.addWidget(settings)
@@ -371,6 +400,7 @@ class VideoTab(QWidget):
         hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.Stretch)
         hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
         ql.addWidget(self.table, 1)
         root.addWidget(queue_panel, 1)
 
@@ -503,11 +533,16 @@ class VideoTab(QWidget):
         validation: ValidationResult,
         video_path: str,
         output_dir: str,
+        audio_dir: str = "",
+        vo_speed: float = 1.0,
     ):
         self.segments = segments
         self.validation = validation
         self.video_path = video_path
         self.output_dir = output_dir
+        if audio_dir:
+            self.audio_dir = audio_dir
+        self.vo_speed = float(vo_speed or 1.0)
         self._sync_existing_outputs()
         self._update_gate_banner()
         self.refresh_table()
@@ -567,7 +602,9 @@ class VideoTab(QWidget):
         enabled = [s for s in self.segments if s.enabled]
         take = float(self.take_spin.value())
         skip = float(self.skip_spin.value())
+        use_fit = self.auto_fit_vo.isChecked()
         self._row_by_stem.clear()
+        self._visible_segments = list(enabled)
         mono = monospace_font(10)
 
         self.table.setRowCount(len(enabled))
@@ -578,9 +615,22 @@ class VideoTab(QWidget):
             name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(row, 0, name_item)
 
-            mode_txt = "UTUH (Visual)" if seg.cut_mode == "full" else f"3/10 ({take:.0f}/{skip:.0f})"
+            eff_take, eff_skip, fitted = (take, skip, False)
+            if seg.cut_mode == "full":
+                mode_txt = "UTUH (Visual)"
+            else:
+                if use_fit:
+                    eff_take, eff_skip, fitted = compute_autofit_take_skip(
+                        seg, take_sec=take, skip_sec=skip, audio_dir=self.audio_dir, vo_speed=self.vo_speed
+                    )
+                if fitted:
+                    mode_txt = f"3/10 ({eff_take:.0f}/{eff_skip:g} Fit)"
+                else:
+                    mode_txt = f"3/10 ({take:.0f}/{skip:.0f})"
             mode_item = QTableWidgetItem(mode_txt)
             mode_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            if fitted:
+                mode_item.setForeground(QColor(PALETTE["warning"]))
             self.table.setItem(row, 1, mode_item)
 
             ts_item = QTableWidgetItem(f"{seg.start} -> {seg.end}")
@@ -588,7 +638,7 @@ class VideoTab(QWidget):
             ts_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(row, 2, ts_item)
 
-            est = seg.estimated_clip_seconds(take_sec=take, skip_sec=skip)
+            est = seg.estimated_clip_seconds(take_sec=eff_take, skip_sec=eff_skip)
             est_item = QTableWidgetItem(f"~{est:.1f}s")
             est_item.setFont(mono)
             est_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -739,6 +789,10 @@ class VideoTab(QWidget):
             fast_copy_full=self.fast_copy_full.isChecked(),
             workers=int(self.workers_spin.value()),
             encoder=str(self.encoder_combo.currentData() or "auto"),
+            auto_fit_vo=self.auto_fit_vo.isChecked(),
+            audio_dir=self.audio_dir,
+            vo_speed=self.vo_speed,
+            hwaccel_decode=self.hwaccel_decode_chk.isChecked(),
             run_all=run_all,
             single_segment=single_segment,
             pause_event=self.pause_event,
@@ -820,6 +874,31 @@ class VideoTab(QWidget):
                 s.status = "MENUNGGU"
                 s.error = ""
         self.refresh_table()
+
+    def _on_row_double_clicked(self, row: int, _col: int):
+        if not (0 <= row < len(self._visible_segments)):
+            return
+        seg = self._visible_segments[row]
+        if seg.status == "GAGAL" and seg.error:
+            dlg = ErrorDetailDialog(
+                f"{seg.file_stem}.mp4 ({seg.start} -> {seg.end})",
+                seg.error,
+                parent=self,
+            )
+            dlg.exec()
+            return
+        out_path = seg.output_video or os.path.join(self.output_dir, f"{seg.file_stem}.mp4")
+        if os.path.exists(out_path):
+            os.startfile(out_path)
+        else:
+            info = (
+                f"File      : {seg.file_stem}.mp4\n"
+                f"Mode      : {seg.cut_mode}\n"
+                f"Timestamp : {seg.start} -> {seg.end}\n"
+                f"Catatan   : {seg.editor_note or '-'}\n"
+                f"Status    : {seg.status}"
+            )
+            ErrorDetailDialog(f"Info Klip | {seg.file_stem}", info, parent=self).exec()
 
     def open_clip(self, seg: TimestampSegment):
         path = seg.output_video or os.path.join(self.output_dir, f"{seg.file_stem}.mp4")

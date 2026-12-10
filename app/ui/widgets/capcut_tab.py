@@ -14,7 +14,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.capcut_packager import build_capcut_rows, write_capcut_csv, write_capcut_summary
+from core.capcut_packager import (
+    build_capcut_rows,
+    write_capcut_csv,
+    write_capcut_srt,
+    write_capcut_summary,
+)
 from core.timestamp_engine import TimestampSegment
 from ui.motion import PALETTE, AnimatedButton, monospace_font
 
@@ -70,6 +75,10 @@ class CapCutTab(QWidget):
         gen_csv_btn.clicked.connect(self.generate_csv_file)
         btns.addWidget(gen_csv_btn)
 
+        self.export_srt_btn = AnimatedButton("Export Subtitle .SRT", icon_name="table", variant="secondary")
+        self.export_srt_btn.clicked.connect(self.generate_srt_file)
+        btns.addWidget(self.export_srt_btn)
+
         btns.addStretch()
 
         open_vid_btn = AnimatedButton("Buka 01_VIDEO_CLIPS", icon_name="film", variant="secondary")
@@ -118,8 +127,8 @@ class CapCutTab(QWidget):
         steps_lbl = QLabel(
             "1. Drag seluruh file dari 01_VIDEO_CLIPS/ ke track Video utama CapCut (urutan Part_001, Part_002, Part_002_VISUAL sudah kronologis).\n"
             "2. Drag seluruh file dari 02_AUDIO_VO/ ke track Audio sesuai nomor Part masing-masing.\n"
-            "3. Editing Final: rapikan transisi, audio/BGM, visual klip *_VISUAL.mp4 (audio asli terjaga), dan subtitle.\n"
-            "4. Review Final: jika ada bagian kurang pas, revisi di CapCut; jika lolos, Export Video Final (DONE)."
+            "3. (Opsional) Klik Export Subtitle .SRT lalu drag CAPCUT_SUBTITLES.srt ke track Text CapCut untuk subtitle otomatis tanpa typo.\n"
+            "4. Editing Final: rapikan transisi, audio/BGM, visual klip *_VISUAL.mp4 (audio asli terjaga), lalu Review Final & Export Video."
         )
         steps_lbl.setWordWrap(True)
         steps_lbl.setStyleSheet(f"color:{PALETTE['text_muted']};")
@@ -280,6 +289,25 @@ class CapCutTab(QWidget):
             self,
             "CSV Tersimpan",
             f"CAPCUT_SUMMARY.csv berhasil dibuat:\n{csv_path}",
+        )
+
+    def generate_srt_file(self):
+        if not self.project_dir:
+            return
+        srt_path = write_capcut_srt(
+            project_dir=self.project_dir,
+            segments=self.segments,
+            video_dir=self.video_dir,
+            audio_dir=self.audio_dir,
+            take_sec=self.take_sec,
+            skip_sec=self.skip_sec,
+            speed=self.speed,
+            probe_video=True,
+        )
+        QMessageBox.information(
+            self,
+            "Subtitle SRT Tersimpan",
+            f"CAPCUT_SUBTITLES.srt siap di-drag ke CapCut:\n{srt_path}",
         )
 
     def _open_dir(self, path: str):

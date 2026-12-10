@@ -10,7 +10,8 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
     sys.path.insert(0, str(APP_ROOT))
 
-from core.timestamp_engine import TimestampSegment
+from core.pause_parser import parse_pause_markers
+from core.timestamp_engine import TimestampSegment, clean_narration
 from core.video_cutter import probe_video_duration
 
 _WAV_DUR_CACHE: dict[tuple[str, int, int], float] = {}
@@ -221,6 +222,130 @@ def write_capcut_csv(
     return csv_path
 
 
+def _format_srt_ts(seconds: float) -> str:
+    ms_total = max(0, int(round(float(seconds) * 1000)))
+    h = ms_total // 3_600_000
+    m = (ms_total % 3_600_000) // 60_000
+    s = (ms_total % 60_000) // 1000
+    ms = ms_total % 1000
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _split_caption_lines(text: str, max_words: int = 7) -> list[str]:
+    """Break narration text into short, readable 5-7 word CapCut subtitle cues."""
+    clean = re.sub(r"\s+", " ", str(text or "").strip())
+    if not clean:
+        return []
+    clauses = [c.strip() for c in re.split(r"(?<=[.!?,;:])\s+", clean) if c.strip()]
+    cues: list[str] = []
+    limit = max(3, int(max_words))
+    for clause in clauses:
+        words = clause.split()
+        if len(words) <= limit:
+            if cues and len(cues[-1].split()) + len(words) <= limit and not cues[-1].endswith((".", "!", "?")):
+                cues[-1] = f"{cues[-1]} {clause}"
+            else:
+                cues.append(clause)
+        else:
+            for i in range(0, len(words), limit):
+                piece = " ".join(words[i:i + limit]).strip()
+                if piece:
+                    cues.append(piece)
+    return cues
+
+
+def write_capcut_srt(
+    project_dir: str | Path,
+    segments: list[TimestampSegment],
+    video_dir: str | Path,
+    audio_dir: str | Path,
+    take_sec: float = 3.0,
+    skip_sec: float = 10.0,
+    speed: float = 1.0,
+    max_words_per_cue: int = 7,
+    probe_video: bool = True,
+) -> Path:
+    """Generate chronological CAPCUT_SUBTITLES.srt aligned to video clips and VO durations."""
+    proj = Path(project_dir)
+    proj.mkdir(parents=True, exist_ok=True)
+    rows = build_capcut_rows(
+        segments=segments,
+        video_dir=video_dir,
+        audio_dir=audio_dir,
+        take_sec=take_sec,
+        skip_sec=skip_sec,
+        speed=speed,
+        probe_video=probe_video,
+    )
+    seg_by_stem = {s.file_stem: s for s in segments if s.enabled}
+
+    srt_blocks: list[str] = []
+    cue_idx = 1
+    cursor = 0.0
+
+    for r in rows:
+        vid_dur = max(0.0, float(r.get("video_duration") or 0.0))
+        if r["kind"] == "visual_gap":
+            cursor += vid_dur
+            continue
+
+        vo_dur = max(0.0, float(r.get("vo_duration") or 0.0))
+        slot_dur = vid_dur if vid_dur > 0 else vo_dur
+        seg = seg_by_stem.get(r["file_stem"])
+        raw_narration = clean_narration(seg.text) if seg else ""
+        if not raw_narration or vo_dur <= 0.1:
+            cursor += slot_dur
+            continue
+
+        parsed = parse_pause_markers(raw_narration)
+        items: list[tuple[str, object]] = []
+        total_pause = 0.0
+        total_chars = 0
+        for kind, val in parsed:
+            if kind == "pause":
+                p_dur = max(0.0, float(val))
+                total_pause += p_dur
+                items.append(("pause", p_dur))
+            else:
+                cues = _split_caption_lines(str(val), max_words=max_words_per_cue)
+                for cue in cues:
+                    total_chars += max(1, len(cue))
+                    items.append(("cue", cue))
+
+        if total_chars == 0:
+            cursor += slot_dur
+            continue
+
+        scale_pause = 1.0
+        if total_pause >= vo_dur * 0.75 and total_pause > 0:
+            scale_pause = (vo_dur * 0.4) / total_pause
+        speech_budget = max(0.4, vo_dur - total_pause * scale_pause)
+
+        part_pos = cursor
+        max_end = cursor + max(slot_dur, vo_dur)
+        for kind, val in items:
+            if kind == "pause":
+                part_pos = min(max_end, part_pos + float(val) * scale_pause)
+                continue
+            cue_txt = str(val)
+            frac = max(1, len(cue_txt)) / total_chars
+            dur = max(0.30, speech_budget * frac)
+            c_start = part_pos
+            c_end = min(max_end, c_start + dur)
+            if c_end - c_start >= 0.15:
+                srt_blocks.append(
+                    f"{cue_idx}\n{_format_srt_ts(c_start)} --> {_format_srt_ts(c_end)}\n{cue_txt}\n"
+                )
+                cue_idx += 1
+            part_pos = c_end
+
+        cursor += slot_dur
+
+    srt_path = proj / "CAPCUT_SUBTITLES.srt"
+    srt_path.write_text("\n".join(srt_blocks), encoding="utf-8")
+    return srt_path
+
+
 def write_capcut_summary(
     project_dir: str | Path,
     segments: list[TimestampSegment],
@@ -260,7 +385,7 @@ def write_capcut_summary(
     total_est_vo = sum(r["vo_duration"] for r in nar_rows)
 
     lines = [
-        "# CAPCUT SUMMARY — JIMAT STUDIO",
+        "# CAPCUT SUMMARY - JIMAT STUDIO",
         "",
         f"- **Dibuat**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"- **Video Sumber**: `{video_path or '-'}`",
@@ -297,8 +422,8 @@ def write_capcut_summary(
         "",
         "1. **Import Folder**: Drag seluruh isi `01_VIDEO_CLIPS/` ke track Video utama CapCut (urutan `Part_001.mp4`, `Part_002.mp4`, `Part_002_VISUAL.mp4`, ... otomatis kronologis).",
         "2. **Gabungkan Video + VO**: Drag seluruh isi `02_AUDIO_VO/` ke track Audio di bawah klip `Part_XXX.mp4` yang sesuai nomornya.",
-        "3. **Sisipkan Visual/Dialog**: Klip `Part_XXX_VISUAL.mp4` sudah dipotong utuh dengan audio film asli—cek kolom *Catatan Editor* di atas untuk dialog/momen pentingnya.",
-        "4. **Editing Final**: Tambahkan transisi, penyesuaian volume BGM/dialog, efek visual, dan auto-caption/subtitle.",
+        "3. **Sisipkan Visual/Dialog**: Klip `Part_XXX_VISUAL.mp4` sudah dipotong utuh dengan audio film asli (cek kolom *Catatan Editor* di atas untuk dialog/momen pentingnya).",
+        "4. **Editing Final & Subtitle**: Tambahkan transisi, penyesuaian volume BGM/dialog, efek visual, serta import `CAPCUT_SUBTITLES.srt` bila Anda mengekspor subtitle otomatis.",
         "5. **Review Final -> Export Video Final**: Periksa sinkronisasi dari awal sampai akhir sebelum export.",
         "",
     ])

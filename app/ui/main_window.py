@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QPainter, QPixmap
+from PySide6.QtGui import QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -35,6 +35,7 @@ from core.asset_loader import (
 )
 from core.document_reader import FILE_DIALOG_FILTER
 from core.capcut_packager import write_capcut_summary
+from core.settings_store import load_settings, save_settings
 from core.timestamp_engine import (
     TimestampSegment,
     ValidationResult,
@@ -101,6 +102,8 @@ class MainWindow(QMainWindow):
         self.validation = ValidationResult(False, [], [], "Belum diekstrak.")
 
         self._build_ui()
+        self._apply_saved_settings()
+        self._setup_shortcuts()
         self._connect_signals()
         self.load_default_assets()
 
@@ -136,8 +139,13 @@ class MainWindow(QMainWindow):
         title_box.addWidget(sub)
         header_row.addLayout(title_box, 1)
 
+        self.run_pipeline_btn = AnimatedButton("Jalankan Video + VO", icon_name="play", variant="primary")
+        self.run_pipeline_btn.setToolTip("Potong semua klip video dan generate semua Voice Over secara bersamaan.")
+        self.run_pipeline_btn.clicked.connect(self.run_full_pipeline)
+        header_row.addWidget(self.run_pipeline_btn)
+
         refresh_btn = AnimatedButton("Refresh", icon_name="refresh", variant="ghost")
-        refresh_btn.setToolTip("Pindai ulang folder 01_INPUT")
+        refresh_btn.setToolTip("Pindai ulang folder 01_INPUT (F5)")
         refresh_btn.clicked.connect(lambda: self.refresh_assets(auto_load=True))
         header_row.addWidget(refresh_btn)
 
@@ -233,8 +241,152 @@ class MainWindow(QMainWindow):
         return super().eventFilter(obj, event)
 
     def closeEvent(self, event):
+        self._save_user_settings()
         self.video_tab.shutdown_background_tasks()
+        self.voice_tab.shutdown_background_tasks()
         super().closeEvent(event)
+
+    def _setup_shortcuts(self):
+        for idx in range(4):
+            sc = QShortcut(QKeySequence(f"Ctrl+{idx + 1}"), self)
+            sc.activated.connect(lambda i=idx: self._switch_tab(i))
+        sc_save = QShortcut(QKeySequence("Ctrl+S"), self)
+        sc_save.activated.connect(self._shortcut_save)
+        sc_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
+        sc_undo.activated.connect(self._shortcut_undo)
+        sc_ref = QShortcut(QKeySequence("F5"), self)
+        sc_ref.activated.connect(lambda: self.refresh_assets(auto_load=True))
+
+    def _shortcut_save(self):
+        if self.segments:
+            self.save_validated_manifest()
+        else:
+            self.save_project(silent=False)
+
+    def _shortcut_undo(self):
+        if self.tabs.currentIndex() == 0 and not self.timestamp_tab.raw_script_edit.hasFocus():
+            self.timestamp_tab.undo_last()
+
+    def _apply_saved_settings(self):
+        cfg = load_settings()
+        if not cfg:
+            return
+        try:
+            w = int(cfg.get("window_width", 0) or 0)
+            h = int(cfg.get("window_height", 0) or 0)
+            if w >= 900 and h >= 650:
+                self.resize(w, h)
+
+            if "include_visual_gaps" in cfg:
+                self.timestamp_tab.include_gaps_chk.setChecked(bool(cfg["include_visual_gaps"]))
+
+            vs = cfg.get("video", {})
+            if isinstance(vs, dict):
+                self.video_tab.take_spin.setValue(int(vs.get("take_sec", 3)))
+                self.video_tab.skip_spin.setValue(int(vs.get("skip_sec", 10)))
+                self.video_tab.crf_spin.setValue(int(vs.get("crf", 23)))
+                p_idx = self.video_tab.preset_combo.findData(vs.get("preset", "fast"))
+                if p_idx >= 0:
+                    self.video_tab.preset_combo.setCurrentIndex(p_idx)
+                e_idx = self.video_tab.encoder_combo.findData(vs.get("encoder", "auto"))
+                if e_idx >= 0:
+                    self.video_tab.encoder_combo.setCurrentIndex(e_idx)
+                if "workers" in vs:
+                    self.video_tab.workers_spin.blockSignals(True)
+                    self.video_tab.workers_spin.setValue(int(vs["workers"]))
+                    self.video_tab.workers_spin.blockSignals(False)
+                if "fast_copy_full" in vs:
+                    self.video_tab.fast_copy_full.setChecked(bool(vs["fast_copy_full"]))
+                if "mute_310" in vs:
+                    self.video_tab.mute_310.setChecked(bool(vs["mute_310"]))
+                if "auto_fit_vo" in vs:
+                    self.video_tab.auto_fit_vo.setChecked(bool(vs["auto_fit_vo"]))
+                if "hwaccel_decode" in vs:
+                    self.video_tab.hwaccel_decode_chk.setChecked(bool(vs["hwaccel_decode"]))
+
+            vo = cfg.get("voice", {})
+            if isinstance(vo, dict):
+                ref_p = str(vo.get("reference_path", "") or "")
+                if ref_p and os.path.isfile(ref_p):
+                    self.voice_tab.set_reference(ref_p)
+                if "word_limit" in vo:
+                    self.voice_tab.word_limit.setValue(int(vo["word_limit"]))
+                if "inference_steps" in vo:
+                    self.voice_tab.steps_spin.setValue(int(vo["inference_steps"]))
+                if "timestamp_mode" in vo:
+                    self.voice_tab.timestamp_mode.setChecked(bool(vo["timestamp_mode"]))
+                if "include_outro" in vo:
+                    self.voice_tab.include_outro.setChecked(bool(vo["include_outro"]))
+                if "ultimate_clone" in vo:
+                    self.voice_tab.ultimate_clone.setChecked(bool(vo["ultimate_clone"]))
+                if "normalize_lufs" in vo:
+                    self.voice_tab.normalize_lufs.setChecked(bool(vo["normalize_lufs"]))
+                if "trim_silence" in vo:
+                    self.voice_tab.trim_silence_chk.setChecked(bool(vo["trim_silence"]))
+                if "speed_rate" in vo:
+                    s_idx = self.voice_tab.speed_combo.findData(float(vo["speed_rate"]))
+                    if s_idx >= 0:
+                        self.voice_tab.speed_combo.setCurrentIndex(s_idx)
+        except Exception:
+            pass
+
+    def _save_user_settings(self):
+        try:
+            payload = {
+                "window_width": self.width(),
+                "window_height": self.height(),
+                "include_visual_gaps": self.timestamp_tab.include_gaps_chk.isChecked(),
+                "video": {
+                    "take_sec": self.video_tab.take_spin.value(),
+                    "skip_sec": self.video_tab.skip_spin.value(),
+                    "crf": self.video_tab.crf_spin.value(),
+                    "preset": self.video_tab.preset_combo.currentData(),
+                    "workers": self.video_tab.workers_spin.value(),
+                    "encoder": self.video_tab.encoder_combo.currentData(),
+                    "fast_copy_full": self.video_tab.fast_copy_full.isChecked(),
+                    "mute_310": self.video_tab.mute_310.isChecked(),
+                    "auto_fit_vo": self.video_tab.auto_fit_vo.isChecked(),
+                    "hwaccel_decode": self.video_tab.hwaccel_decode_chk.isChecked(),
+                },
+                "voice": {
+                    "reference_path": self.voice_tab.reference_path,
+                    "word_limit": self.voice_tab.word_limit.value(),
+                    "inference_steps": self.voice_tab.steps_spin.value(),
+                    "timestamp_mode": self.voice_tab.timestamp_mode.isChecked(),
+                    "include_outro": self.voice_tab.include_outro.isChecked(),
+                    "ultimate_clone": self.voice_tab.ultimate_clone.isChecked(),
+                    "normalize_lufs": self.voice_tab.normalize_lufs.isChecked(),
+                    "trim_silence": self.voice_tab.trim_silence_chk.isChecked(),
+                    "speed_rate": float(self.voice_tab.speed_combo.currentData() or 1.0),
+                },
+            }
+            save_settings(payload)
+        except Exception:
+            pass
+
+    def run_full_pipeline(self):
+        """Start both video cutting (GPU/CPU) and Voice Over generation concurrently."""
+        if not self.video_tab._validate_before_run():
+            return
+        try:
+            self.voice_tab.ensure_engine()
+        except Exception as exc:
+            QMessageBox.critical(self, "Voice Over Belum Siap", str(exc))
+            return
+        if not self.voice_tab.parts:
+            QMessageBox.warning(self, "Part VO Kosong", "Belum ada Part narasi VO untuk dijalankan.")
+            return
+
+        if not self.video_tab._is_running():
+            self.video_tab.cut_all()
+        if not self.voice_tab._is_generation_running():
+            self.voice_tab.generate_all()
+        self._update_pipeline_button()
+
+    def _update_pipeline_button(self):
+        busy = self.video_tab._is_running() or self.voice_tab._is_generation_running()
+        self.run_pipeline_btn.setEnabled(not busy and self.validation.is_valid)
+        self.run_pipeline_btn.setText("Sedang Berjalan..." if busy else "Jalankan Video + VO")
 
     def _connect_signals(self):
         self.timestamp_tab.segments_changed.connect(self._on_segments_changed)
@@ -249,6 +401,7 @@ class MainWindow(QMainWindow):
 
         self.voice_tab.sync_requested.connect(self._on_voice_sync_requested)
         self.voice_tab.vo_updated.connect(self._on_outputs_updated)
+        self.voice_tab.speed_changed.connect(self._on_voice_speed_changed)
         self.voice_tab.project_save_requested.connect(lambda: self.save_project(silent=True))
 
     def _video_out_dir(self) -> str:
@@ -421,6 +574,17 @@ class MainWindow(QMainWindow):
     def _on_cutting_params_changed(self, take_sec: float, skip_sec: float):
         self.timestamp_tab.set_video_context(self.video_duration_sec, take_sec=take_sec, skip_sec=skip_sec)
 
+    def _on_voice_speed_changed(self, speed_rate: float):
+        self.video_tab.set_context(
+            segments=self.segments,
+            validation=self.validation,
+            video_path=self.video_path,
+            output_dir=self._video_out_dir(),
+            audio_dir=self._audio_out_dir(),
+            vo_speed=float(speed_rate),
+        )
+        self._refresh_capcut_and_stepper()
+
     def _on_segments_changed(self, segments: list[TimestampSegment], validation: ValidationResult):
         self.segments = segments
         self.validation = validation
@@ -429,6 +593,8 @@ class MainWindow(QMainWindow):
             validation=validation,
             video_path=self.video_path,
             output_dir=self._video_out_dir(),
+            audio_dir=self._audio_out_dir(),
+            vo_speed=float(self.voice_tab.speed_combo.currentData() or 1.0),
         )
         self.voice_tab.sync_from_segments(
             segments=segments,
@@ -437,6 +603,7 @@ class MainWindow(QMainWindow):
             silent=True,
         )
         self._refresh_capcut_and_stepper()
+        self._update_pipeline_button()
 
     def _on_voice_sync_requested(self):
         self.voice_tab.sync_from_segments(
@@ -449,6 +616,7 @@ class MainWindow(QMainWindow):
 
     def _on_outputs_updated(self):
         self._refresh_capcut_and_stepper()
+        self._update_pipeline_button()
 
     def _refresh_capcut_and_stepper(self):
         self.capcut_tab.set_context(
@@ -543,6 +711,8 @@ class MainWindow(QMainWindow):
                 "encoder": self.video_tab.encoder_combo.currentData(),
                 "fast_copy_full": self.video_tab.fast_copy_full.isChecked(),
                 "mute_310": self.video_tab.mute_310.isChecked(),
+                "auto_fit_vo": self.video_tab.auto_fit_vo.isChecked(),
+                "hwaccel_decode": self.video_tab.hwaccel_decode_chk.isChecked(),
             },
             "reference_path": self.voice_tab.reference_path,
             "reference_transcript": self.voice_tab.transcript.toPlainText(),
@@ -552,6 +722,8 @@ class MainWindow(QMainWindow):
             "timestamp_mode": self.voice_tab.timestamp_mode.isChecked(),
             "include_outro": self.voice_tab.include_outro.isChecked(),
             "ultimate_clone": self.voice_tab.ultimate_clone.isChecked(),
+            "normalize_lufs": self.voice_tab.normalize_lufs.isChecked(),
+            "trim_silence": self.voice_tab.trim_silence_chk.isChecked(),
             "speed_rate": float(self.voice_tab.speed_combo.currentData() or 1.0),
             "script": self.voice_tab.script.toPlainText(),
             "parts": [p.__dict__ for p in self.voice_tab.parts],
@@ -593,6 +765,10 @@ class MainWindow(QMainWindow):
                 self.video_tab.encoder_combo.setCurrentIndex(e_idx)
             self.video_tab.fast_copy_full.setChecked(bool(vs.get("fast_copy_full", True)))
             self.video_tab.mute_310.setChecked(bool(vs.get("mute_310", False)))
+            if "auto_fit_vo" in vs:
+                self.video_tab.auto_fit_vo.setChecked(bool(vs.get("auto_fit_vo", True)))
+            if "hwaccel_decode" in vs:
+                self.video_tab.hwaccel_decode_chk.setChecked(bool(vs.get("hwaccel_decode", True)))
 
         self.voice_tab.set_reference(data.get("reference_path", ""))
         self.voice_tab.transcript.setPlainText(data.get("reference_transcript", ""))
@@ -602,6 +778,10 @@ class MainWindow(QMainWindow):
         self.voice_tab.timestamp_mode.setChecked(bool(data.get("timestamp_mode", True)))
         self.voice_tab.include_outro.setChecked(bool(data.get("include_outro", False)))
         self.voice_tab.ultimate_clone.setChecked(bool(data.get("ultimate_clone", False)))
+        if "normalize_lufs" in data:
+            self.voice_tab.normalize_lufs.setChecked(bool(data.get("normalize_lufs", True)))
+        if "trim_silence" in data:
+            self.voice_tab.trim_silence_chk.setChecked(bool(data.get("trim_silence", True)))
         speed_rate = float(data.get("speed_rate", 1.0))
         s_idx = self.voice_tab.speed_combo.findData(speed_rate)
         self.voice_tab.speed_combo.setCurrentIndex(s_idx if s_idx >= 0 else 3)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import (
     QAbstractAnimation,
     QEasingCurve,
@@ -23,9 +25,15 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
     QGraphicsOpacityEffect,
+    QHBoxLayout,
+    QLabel,
     QProgressBar,
     QPushButton,
+    QTextEdit,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -211,6 +219,20 @@ def make_icon(name: str, color: str = "#EAE5DC", size: int = 16) -> QIcon:
         p.drawLine(pt(5.2, 6.0), pt(10.8, 6.0))
         p.drawLine(pt(5.2, 8.8), pt(10.8, 8.8))
         p.drawLine(pt(5.2, 11.4), pt(8.8, 11.4))
+    elif name in ("volume", "speaker"):
+        path = QPainterPath()
+        path.moveTo(pt(2.6, 6.2))
+        path.lineTo(pt(5.4, 6.2))
+        path.lineTo(pt(8.8, 3.2))
+        path.lineTo(pt(8.8, 12.8))
+        path.lineTo(pt(5.4, 9.8))
+        path.lineTo(pt(2.6, 9.8))
+        path.closeSubpath()
+        p.setBrush(col)
+        p.drawPath(path)
+        p.setBrush(Qt.NoBrush)
+        p.drawArc(QRectF(9.0 * k, 5.0 * k, 3.4 * k, 6.0 * k), -60 * 16, 120 * 16)
+        p.drawArc(QRectF(9.4 * k, 3.2 * k, 5.0 * k, 9.6 * k), -55 * 16, 110 * 16)
 
     p.end()
     icon = QIcon()
@@ -874,6 +896,54 @@ def fade_in_widget(widget: QWidget, duration_ms: int = 140):
     anim.start(QAbstractAnimation.DeleteWhenStopped)
 
 
+class ErrorDetailDialog(QDialog):
+    """Readable detail viewer for failed jobs or full file logs with 1-click clipboard copy."""
+
+    def __init__(self, title_text: str, detail_text: str, file_path: str = "", parent=None):
+        super().__init__(parent)
+        self.file_path = file_path
+        self.setWindowTitle(f"Detail Log | {title_text}")
+        self.resize(700, 380)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        hdr = QLabel(title_text)
+        hdr.setStyleSheet(f"font-size:14px; font-weight:700; color:{PALETTE['text']};")
+        layout.addWidget(hdr)
+
+        self.viewer = QTextEdit()
+        self.viewer.setReadOnly(True)
+        self.viewer.setFont(monospace_font(10))
+        self.viewer.setPlainText(detail_text or "-")
+        layout.addWidget(self.viewer, 1)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.copy_btn = AnimatedButton("Salin Pesan", icon_name="export", variant="secondary")
+        self.copy_btn.clicked.connect(self._copy_text)
+        btns.addWidget(self.copy_btn)
+
+        if file_path and os.path.exists(file_path):
+            open_btn = AnimatedButton("Buka File", icon_name="open", variant="ghost")
+            open_btn.clicked.connect(lambda: os.startfile(file_path))
+            btns.addWidget(open_btn)
+
+        btns.addStretch()
+        close_btn = AnimatedButton("Tutup", variant="primary")
+        close_btn.clicked.connect(self.accept)
+        btns.addWidget(close_btn)
+        layout.addLayout(btns)
+
+    def _copy_text(self):
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.viewer.toPlainText())
+        self.copy_btn.setText("Tersalin!")
+        QTimer.singleShot(1400, lambda: self.copy_btn.setText("Salin Pesan"))
+
+
 def build_app_stylesheet() -> str:
     return f"""
         QMainWindow {{
@@ -993,6 +1063,24 @@ def build_app_stylesheet() -> str:
         QListWidget {{
             background: #141312;
             border: 1px solid {PALETTE['border']};
+            border-radius: 6px;
+        }}
+        QSlider::groove:horizontal {{
+            background: #141312;
+            border: 1px solid {PALETTE['border']};
+            height: 6px;
+            border-radius: 3px;
+        }}
+        QSlider::sub-page:horizontal {{
+            background: {PALETTE['accent']};
+            border-radius: 3px;
+        }}
+        QSlider::handle:horizontal {{
+            background: {PALETTE['text']};
+            border: 1px solid {PALETTE['accent']};
+            width: 13px;
+            height: 13px;
+            margin: -5px 0;
             border-radius: 6px;
         }}
         QSplitter::handle:vertical {{

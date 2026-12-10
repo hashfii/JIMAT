@@ -195,6 +195,18 @@ Jika ingin menjalankan ekstraksi timestamp atau pemotongan video tanpa membuka G
 
 ## 7. Update Logs
 
+### v4.5 (2026-12-10)
+- **Prioritas Tinggi (Otomatisasi & Kecepatan Produksi)**:
+  - **Auto-Fit 3/10 >= Durasi VO (`video_cutter.py` & `video_tab.py`)**: Menyesuaikan otomatis jeda `skip` khusus pada Part `3/10` yang durasi klipnya lebih pendek dari durasi VO agar langsung pas di CapCut tanpa perlu stretch manual (tersedia juga di CLI via `--auto-fit-vo`).
+  - **Eksekusi Paralel 1-Klik (`Jalankan Video + VO`)**: Menjalankan pemotongan video (`JIMAT 310`) dan generate audio VO (`JIMAT BUNSHIN`) secara bersamaan dari header aplikasi.
+  - **Auto-Generate Subtitle `.SRT` (`CAPCUT_SUBTITLES.srt`)**: Tombol **Export Subtitle .SRT** di Tab Output CapCut untuk menghasilkan file subtitle kronologis siap drag ke timeline CapCut (memperhitungkan posisi klip visual `UTUH` dan jeda `[PAUSE:x]`).
+  - **Loudness `-16 LUFS` & Auto-Trim Hening VO**: Normalisasi volume standar *broadcast* (`loudnorm=I=-16:TP=-1.5:LRA=11`) dalam satu pass FFmpeg beserta pemangkasan otomatis jeda hening awal/akhir tiap `Part_XXX.wav`.
+- **Prioritas Menengah & Stabilitas**:
+  - **Hardware Decode GPU (`-hwaccel d3d11va` / `cuda`)**: Akselerasi dekode video di GPU dengan fallback bertingkat otomatis (`--no-hwaccel-decode` di CLI).
+  - **Test Suara (1 Kalimat) & Mini Audio Player**: Preview sampel suara referensi maupun hasil VO langsung di dalam Tab Voice Over sebelum batch penuh berjalan.
+  - **Auto-Save Preferensi (`app/.jimat_settings.json`)**: Mengingat otomatis setelan terakhir (`Take/Skip`, `Auto-Fit`, `Encoder`, `Steps`, `Speed VO`, `-16 LUFS`, `Voice Ref`, dan ukuran jendela).
+  - **Clean Shutdown, Shortcut Keyboard, & Dialog Error**: Penutupan aman seluruh thread video/VO/audio saat keluar aplikasi, shortcut (`Ctrl+1..4`, `Ctrl+S`, `Ctrl+Z`, `F5`), dialog detail error yang bisa disalin (`Salin Pesan`), serta pembersihan modul legacy `queue_manager.py` & `script_splitter.py`.
+
 ### v4.4 (2026-12-10)
 - **Perbaikan Total Deadlock Pemotongan Video (`video_cutter.py`)**:
   - Memperbaiki hang/stuck pada `_run_ffmpeg` akibat pipe buffer 4 KB penuh dengan menambahkan reader thread berkelanjutan pada `stderr`/`stdout`, `-nostdin`, serta pembacaan progress FFmpeg real-time (`-progress pipe:1`) agar persentase klip `UTUH` dan total progress bar selalu bergerak.

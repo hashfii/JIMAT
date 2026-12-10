@@ -502,6 +502,72 @@ def build_video_encode_args(
     return args
 
 
+def build_hwaccel_decode_args(encoder: str = "auto", enabled: bool = True) -> list[str]:
+    """Return FFmpeg hardware decode flags matching the active encoder on Windows."""
+    if not enabled or os.name != "nt":
+        return []
+    enc = (encoder or "").strip().lower()
+    if enc == "h264_nvenc":
+        return ["-hwaccel", "cuda"]
+    if enc in ("h264_amf", "h264_qsv"):
+        return ["-hwaccel", "d3d11va"]
+    return []
+
+
+def compute_autofit_take_skip(
+    segment: TimestampSegment,
+    take_sec: float = 3.0,
+    skip_sec: float = 10.0,
+    audio_dir: str | Path | None = None,
+    vo_speed: float = 1.0,
+    min_skip: float = 0.0,
+) -> tuple[float, float, bool]:
+    """Adjust skip_sec downward when a 3/10 clip would otherwise be shorter than its VO."""
+    take = max(0.5, float(take_sec))
+    skip = max(0.0, float(skip_sec))
+    if segment.cut_mode != "310":
+        return take, skip, False
+    s_sec = segment.start_seconds
+    e_sec = segment.end_seconds
+    if s_sec is None or e_sec is None or e_sec <= s_sec:
+        return take, skip, False
+
+    target_vo = 0.0
+    if audio_dir:
+        try:
+            from core.capcut_packager import find_audio_parts_for_segment, read_wav_duration
+
+            parts = find_audio_parts_for_segment(segment.part_number, Path(audio_dir))
+            if parts:
+                durs = [read_wav_duration(p) for p in parts]
+                valid = [d for d in durs if d is not None]
+                if valid:
+                    target_vo = sum(valid)
+        except Exception:
+            pass
+    if target_vo <= 0.0:
+        target_vo = segment.estimated_vo_seconds(speed=vo_speed)
+    if target_vo <= 0.0:
+        return take, skip, False
+
+    seg_dur = e_sec - s_sec
+    target_dur = min(seg_dur, target_vo * 1.05)
+    cur_dur = sum(d for _, d in compute_310_chunks(s_sec, e_sec, take_sec=take, skip_sec=skip))
+    if cur_dur >= target_dur or skip <= min_skip:
+        return take, skip, False
+
+    cand = round(skip - 0.5, 2)
+    floor_skip = max(0.0, float(min_skip))
+    while cand >= floor_skip - 1e-6:
+        eff_skip = max(floor_skip, round(cand, 2))
+        est = sum(d for _, d in compute_310_chunks(s_sec, e_sec, take_sec=take, skip_sec=eff_skip))
+        if est >= target_dur:
+            return take, eff_skip, True
+        cand -= 0.5
+
+    return take, floor_skip, floor_skip < skip
+
+
 def compute_310_chunks(
     start_sec: float,
     end_sec: float,
@@ -533,6 +599,9 @@ def build_cut_plan(
     mute_310_audio: bool = False,
     fast_copy_full: bool = True,
     encoder: str = "auto",
+    auto_fit_vo: bool = False,
+    audio_dir: str | Path | None = None,
+    vo_speed: float = 1.0,
 ) -> list[dict]:
     """Build structured cut plan for all enabled segments."""
     out_dir = Path(output_dir)
@@ -544,11 +613,16 @@ def build_cut_plan(
         e_sec = seg.end_seconds
         if s_sec is None or e_sec is None or e_sec <= s_sec:
             continue
+        eff_take, eff_skip, fitted = (float(take_sec), float(skip_sec), False)
         if seg.cut_mode == "full":
             chunk_count = 1
             est_sec = e_sec - s_sec
         else:
-            chunks = compute_310_chunks(s_sec, e_sec, take_sec=take_sec, skip_sec=skip_sec)
+            if auto_fit_vo:
+                eff_take, eff_skip, fitted = compute_autofit_take_skip(
+                    seg, take_sec=take_sec, skip_sec=skip_sec, audio_dir=audio_dir, vo_speed=vo_speed
+                )
+            chunks = compute_310_chunks(s_sec, e_sec, take_sec=eff_take, skip_sec=eff_skip)
             chunk_count = len(chunks)
             est_sec = sum(d for _, d in chunks)
         plan.append(
@@ -562,6 +636,9 @@ def build_cut_plan(
                 "output_path": str(out_dir / f"{seg.file_stem}.mp4"),
                 "chunk_count": chunk_count,
                 "estimated_seconds": round(est_sec, 2),
+                "effective_take": eff_take,
+                "effective_skip": eff_skip,
+                "auto_fitted": fitted,
                 "editor_note": seg.editor_note,
                 "crf": crf,
                 "preset": preset,
@@ -707,6 +784,79 @@ def _run_ffmpeg(
         raise RuntimeError(f"ffmpeg gagal (kode {proc.returncode}): {tail}")
 
 
+def _run_with_hw_fallback(
+    ffmpeg: str,
+    src: Path,
+    seek_sec: float,
+    dur_sec: float,
+    active_encoder: str,
+    hw_decode: bool,
+    crf: int,
+    preset: str,
+    audio_flags: list[str],
+    out_file: Path,
+    threads_per_worker: int = 0,
+    extra_mux_flags: list[str] | None = None,
+    stop_event: threading.Event | None = None,
+    expected_duration_sec: float | None = None,
+    progress_cb=None,
+) -> None:
+    """Encode a slice with 2-tier safety fallback: HW decode+encode -> CPU decode+HW encode -> libx264."""
+    mux_flags = extra_mux_flags or []
+    hw_dec = build_hwaccel_decode_args(active_encoder, enabled=hw_decode)
+    enc_args = build_video_encode_args(
+        active_encoder, crf=crf, preset=preset, threads_per_worker=threads_per_worker
+    )
+
+    def _build_cmd(dec_flags: list[str], v_args: list[str]) -> list[str]:
+        return [
+            ffmpeg, "-y",
+            *dec_flags,
+            "-ss", f"{seek_sec:.3f}",
+            "-i", str(src),
+            "-t", f"{dur_sec:.3f}",
+            *v_args,
+            *audio_flags,
+            *mux_flags,
+            "-avoid_negative_ts", "make_zero",
+            str(out_file),
+        ]
+
+    try:
+        _run_ffmpeg(
+            _build_cmd(hw_dec, enc_args),
+            stop_event=stop_event,
+            expected_duration_sec=expected_duration_sec,
+            progress_cb=progress_cb,
+        )
+    except RuntimeError:
+        if hw_dec:
+            try:
+                _run_ffmpeg(
+                    _build_cmd([], enc_args),
+                    stop_event=stop_event,
+                    expected_duration_sec=expected_duration_sec,
+                    progress_cb=progress_cb,
+                )
+                return
+            except RuntimeError:
+                pass
+        if active_encoder != "libx264":
+            cpus = os.cpu_count() or 4
+            fb_threads = threads_per_worker if threads_per_worker > 0 else max(2, cpus // 2)
+            fb_args = build_video_encode_args(
+                "libx264", crf=crf, preset=preset, threads_per_worker=fb_threads
+            )
+            _run_ffmpeg(
+                _build_cmd([], fb_args),
+                stop_event=stop_event,
+                expected_duration_sec=expected_duration_sec,
+                progress_cb=progress_cb,
+            )
+        else:
+            raise
+
+
 def cut_segment(
     segment: TimestampSegment,
     video_path: str | Path,
@@ -719,6 +869,10 @@ def cut_segment(
     fast_copy_full: bool = True,
     workers: int = 0,
     encoder: str = "auto",
+    auto_fit_vo: bool = False,
+    audio_dir: str | Path | None = None,
+    vo_speed: float = 1.0,
+    hwaccel_decode: bool = True,
     pause_event: threading.Event | None = None,
     stop_event: threading.Event | None = None,
     progress_cb=None,
@@ -763,37 +917,22 @@ def cut_segment(
             ]
             _run_ffmpeg(cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
         else:
-            enc_args = build_video_encode_args(active_encoder, crf=crf, preset=preset)
-            cmd = [
-                ffmpeg, "-y",
-                "-ss", f"{s_sec:.3f}",
-                "-i", str(src),
-                "-t", f"{dur:.3f}",
-                *enc_args,
-                "-c:a", "aac",
-                "-movflags", "+faststart",
-                "-avoid_negative_ts", "make_zero",
-                str(out_mp4),
-            ]
-            try:
-                _run_ffmpeg(cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
-            except RuntimeError:
-                if active_encoder != "libx264":
-                    fb_args = build_video_encode_args("libx264", crf=crf, preset=preset)
-                    fb_cmd = [
-                        ffmpeg, "-y",
-                        "-ss", f"{s_sec:.3f}",
-                        "-i", str(src),
-                        "-t", f"{dur:.3f}",
-                        *fb_args,
-                        "-c:a", "aac",
-                        "-movflags", "+faststart",
-                        "-avoid_negative_ts", "make_zero",
-                        str(out_mp4),
-                    ]
-                    _run_ffmpeg(fb_cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
-                else:
-                    raise
+            _run_with_hw_fallback(
+                ffmpeg=ffmpeg,
+                src=src,
+                seek_sec=s_sec,
+                dur_sec=dur,
+                active_encoder=active_encoder,
+                hw_decode=hwaccel_decode,
+                crf=crf,
+                preset=preset,
+                audio_flags=["-c:a", "aac"],
+                out_file=out_mp4,
+                extra_mux_flags=["-movflags", "+faststart"],
+                stop_event=stop_event,
+                expected_duration_sec=dur,
+                progress_cb=progress_cb,
+            )
 
         if not out_mp4.is_file() or out_mp4.stat().st_size == 0:
             raise RuntimeError(f"Output video kosong untuk {segment.file_stem}.")
@@ -801,8 +940,14 @@ def cut_segment(
             progress_cb(100)
         return out_mp4
 
-    # 3/10 mode with parallel chunk workers
-    chunks = compute_310_chunks(s_sec, e_sec, take_sec=take_sec, skip_sec=skip_sec)
+    # 3/10 mode with optional Auto-Fit >= VO duration and parallel chunk workers
+    eff_take, eff_skip = float(take_sec), float(skip_sec)
+    if auto_fit_vo:
+        eff_take, eff_skip, _ = compute_autofit_take_skip(
+            segment, take_sec=take_sec, skip_sec=skip_sec, audio_dir=audio_dir, vo_speed=vo_speed
+        )
+
+    chunks = compute_310_chunks(s_sec, e_sec, take_sec=eff_take, skip_sec=eff_skip)
     if not chunks:
         raise ValueError(f"{segment.label}: rentang terlalu pendek untuk pola 3/10.")
 
@@ -821,40 +966,20 @@ def cut_segment(
         if not _wait_if_paused(pause_event, stop_event):
             raise InterruptedError("Proses dihentikan.")
         chunk_file = tmp_dir / f"chunk_{idx:04d}.mp4"
-        enc_args = build_video_encode_args(
-            active_encoder, crf=crf, preset=preset, threads_per_worker=threads_per_worker
+        _run_with_hw_fallback(
+            ffmpeg=ffmpeg,
+            src=src,
+            seek_sec=c_start,
+            dur_sec=c_dur,
+            active_encoder=active_encoder,
+            hw_decode=hwaccel_decode,
+            crf=crf,
+            preset=preset,
+            audio_flags=audio_flags,
+            out_file=chunk_file,
+            threads_per_worker=threads_per_worker,
+            stop_event=stop_event,
         )
-        cmd = [
-            ffmpeg, "-y",
-            "-ss", f"{c_start:.3f}",
-            "-i", str(src),
-            "-t", f"{c_dur:.3f}",
-            *enc_args,
-            *audio_flags,
-            "-avoid_negative_ts", "make_zero",
-            str(chunk_file),
-        ]
-        try:
-            _run_ffmpeg(cmd, stop_event=stop_event)
-        except RuntimeError:
-            if active_encoder != "libx264":
-                fb_threads = max(2, cpus // max_workers) if max_workers > 1 else 0
-                fb_args = build_video_encode_args(
-                    "libx264", crf=crf, preset=preset, threads_per_worker=fb_threads
-                )
-                fb_cmd = [
-                    ffmpeg, "-y",
-                    "-ss", f"{c_start:.3f}",
-                    "-i", str(src),
-                    "-t", f"{c_dur:.3f}",
-                    *fb_args,
-                    *audio_flags,
-                    "-avoid_negative_ts", "make_zero",
-                    str(chunk_file),
-                ]
-                _run_ffmpeg(fb_cmd, stop_event=stop_event)
-            else:
-                raise
         if chunk_file.is_file() and chunk_file.stat().st_size > 0:
             return idx, chunk_file
         return idx, None
@@ -947,6 +1072,10 @@ def cut_all_segments(
     fast_copy_full: bool = True,
     workers: int = 0,
     encoder: str = "auto",
+    auto_fit_vo: bool = False,
+    audio_dir: str | Path | None = None,
+    vo_speed: float = 1.0,
+    hwaccel_decode: bool = True,
     overwrite: bool = False,
     pause_event: threading.Event | None = None,
     stop_event: threading.Event | None = None,
@@ -989,6 +1118,10 @@ def cut_all_segments(
                 fast_copy_full=fast_copy_full,
                 workers=workers,
                 encoder=encoder,
+                auto_fit_vo=auto_fit_vo,
+                audio_dir=audio_dir,
+                vo_speed=vo_speed,
+                hwaccel_decode=hwaccel_decode,
                 pause_event=pause_event,
                 stop_event=stop_event,
             )
@@ -1023,6 +1156,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--encoder", default="auto", choices=["auto", "libx264", "h264_nvenc", "h264_qsv", "h264_amf"], help="Encoder video")
     parser.add_argument("--mute-310", action="store_true", help="Bisukan audio asli pada klip mode 3/10")
     parser.add_argument("--reencode-full", action="store_true", help="Re-encode klip UTUH (lebih presisi, lebih lambat)")
+    parser.add_argument("--auto-fit-vo", action="store_true", help="Sesuaikan skip 3/10 agar durasi klip cukup menampung VO")
+    parser.add_argument("--no-hwaccel-decode", action="store_true", help="Nonaktifkan hardware GPU decode")
     parser.add_argument("--no-visual-gaps", action="store_true", help="Abaikan celah visual/dialog jika ekstraksi ulang")
     parser.add_argument("--overwrite", action="store_true", help="Timpa klip video yang sudah ada")
     parser.add_argument("--dry-run", action="store_true", help="Tampilkan rencana pemotongan tanpa mengeksekusi ffmpeg")
@@ -1087,6 +1222,8 @@ def main(argv: list[str] | None = None) -> int:
         mute_310_audio=args.mute_310,
         fast_copy_full=not args.reencode_full,
         encoder=eff_encoder,
+        auto_fit_vo=args.auto_fit_vo,
+        audio_dir=audio_out_dir,
     )
 
     n_310 = sum(1 for item in plan if item["cut_mode"] == "310")
@@ -1096,11 +1233,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         for idx, item in enumerate(plan, start=1):
+            fit_part = f" [AUTO-FIT skip={item['effective_skip']:.1f}s]" if item.get("auto_fitted") else ""
             note_part = f" | {item['editor_note']}" if item["editor_note"] else ""
             print(
                 f"  [{idx:02d}] {item['file_stem']}.mp4 | {item['cut_mode'].upper():4s} | "
                 f"{item['start']} -> {item['end']} | est ~{item['estimated_seconds']:.1f}s "
-                f"({item['chunk_count']} chunk){note_part}"
+                f"({item['chunk_count']} chunk){fit_part}{note_part}"
             )
         print(f"\n[DRY-RUN] Siap memotong {len(plan)} klip video.")
         return 0
@@ -1141,6 +1279,9 @@ def main(argv: list[str] | None = None) -> int:
         fast_copy_full=not args.reencode_full,
         workers=eff_workers,
         encoder=eff_encoder,
+        auto_fit_vo=args.auto_fit_vo,
+        audio_dir=audio_out_dir,
+        hwaccel_decode=not args.no_hwaccel_decode,
         overwrite=args.overwrite,
         segment_cb=_on_seg,
     )
