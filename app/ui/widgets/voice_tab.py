@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import threading
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -24,6 +26,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.asset_loader import prepare_clean_voice_reference
+from core.text_normalizer import load_glossary, save_glossary
 from core.timestamp_engine import TimestampSegment, clean_narration
 from core.video_cutter import find_ffmpeg
 from ui.motion import (
@@ -47,6 +51,11 @@ try:
     from engine.voxcpm_engine import VoxCPMEngine
 except Exception:
     VoxCPMEngine = None
+
+try:
+    from engine.draft_tts_engine import DraftTTSEngine
+except Exception:
+    DraftTTSEngine = None
 
 
 TIMESTAMP_RE = re.compile(r"\[(?:(\d{1,3}):)?(\d{1,2}):(\d{2})\]")
@@ -283,6 +292,12 @@ class GenerationWorker(QObject):
         inference_timesteps=20,
         normalize_lufs=True,
         trim_silence=True,
+        clean_reference=True,
+        normalize_id_text=True,
+        glossary=None,
+        cfg_value=2.0,
+        seed=None,
+        tts_mode="voxcpm",
         engine=None,
     ):
         super().__init__()
@@ -299,15 +314,38 @@ class GenerationWorker(QObject):
         self.inference_timesteps = int(inference_timesteps)
         self.normalize_lufs = bool(normalize_lufs)
         self.trim_silence = bool(trim_silence)
+        self.clean_reference = bool(clean_reference)
+        self.normalize_id_text = bool(normalize_id_text)
+        self.glossary = dict(glossary) if glossary else None
+        self.cfg_value = float(cfg_value)
+        self.seed = seed
+        self.tts_mode = str(tts_mode or "voxcpm")
         self.engine = engine
+        self._effective_reference_path: str | None = None
 
     def _ensure_engine(self):
+        if self.tts_mode != "voxcpm":
+            if DraftTTSEngine is None:
+                raise RuntimeError("Draft TTS engine tidak bisa diimport.")
+            target_voice = "id-ID-GadisNeural" if self.tts_mode == "draft_female" else "id-ID-ArdiNeural"
+            if self.engine is None or not isinstance(self.engine, DraftTTSEngine) or self.engine.voice != target_voice:
+                self.engine = DraftTTSEngine(voice=target_voice)
+            if self.engine.model is None:
+                self.engine_loading.emit()
+                self.engine.load()
+            self.engine_loaded.emit(self.engine)
+            return
+
         if VoxCPMEngine is None:
             raise RuntimeError("VoxCPM engine tidak bisa diimport. Pastikan dependency dan engine tersedia.")
         if not self.reference_path:
-            raise RuntimeError("Pilih reference WAV terlebih dahulu.")
+            raise RuntimeError("Pilih reference audio terlebih dahulu.")
         if self.ultimate_clone and not self.reference_transcript.strip():
             raise RuntimeError("Ultimate Cloning aktif, jadi transcript reference wajib diisi.")
+        if not self._effective_reference_path:
+            self._effective_reference_path = str(
+                prepare_clean_voice_reference(self.reference_path, clean_audio=self.clean_reference)
+            )
         if self.engine is None:
             self.engine = VoxCPMEngine()
         if self.engine.model is None:
@@ -337,18 +375,22 @@ class GenerationWorker(QObject):
             self._ensure_engine()
             os.makedirs(self.output_dir, exist_ok=True)
             out_path = os.path.join(self.output_dir, part.file_stem + ".wav")
-            transcript = self.reference_transcript.strip() if self.ultimate_clone else None
+            transcript = self.reference_transcript.strip() if (self.tts_mode == "voxcpm" and self.ultimate_clone) else None
+            ref_wav = (self._effective_reference_path or self.reference_path) if self.tts_mode == "voxcpm" else None
             self.engine.generate(
                 text=part.text,
-                reference_wav=self.reference_path,
+                reference_wav=ref_wav,
                 reference_transcript=transcript,
                 output_wav=out_path,
-                cfg_value=2.0,
+                cfg_value=self.cfg_value,
                 inference_timesteps=self.inference_timesteps,
+                seed=self.seed,
                 retry_badcase=True,
                 retry_badcase_max_times=3,
                 retry_badcase_ratio_threshold=6.0,
                 trim_silence=self.trim_silence,
+                normalize_id_text=self.normalize_id_text,
+                glossary=self.glossary,
                 stop_event=self.stop_event,
                 progress_cb=lambda pct, p=part: self.part_progress.emit(p, pct),
             )
@@ -415,6 +457,12 @@ class VoiceTestWorker(QObject):
         normalize_lufs: bool,
         trim_silence: bool,
         stop_event: threading.Event,
+        clean_reference: bool = True,
+        normalize_id_text: bool = True,
+        glossary: dict[str, str] | None = None,
+        cfg_value: float = 2.0,
+        seed: int | None = None,
+        tts_mode: str = "voxcpm",
         engine=None,
     ):
         super().__init__()
@@ -427,31 +475,55 @@ class VoiceTestWorker(QObject):
         self.normalize_lufs = bool(normalize_lufs)
         self.trim_silence = bool(trim_silence)
         self.stop_event = stop_event
+        self.clean_reference = bool(clean_reference)
+        self.normalize_id_text = bool(normalize_id_text)
+        self.glossary = dict(glossary) if glossary else None
+        self.cfg_value = float(cfg_value)
+        self.seed = seed
+        self.tts_mode = str(tts_mode or "voxcpm")
         self.engine = engine
 
     def run(self):
         try:
-            if VoxCPMEngine is None:
-                raise RuntimeError("VoxCPM engine tidak bisa diimport.")
-            if self.engine is None:
-                self.engine = VoxCPMEngine()
+            if self.tts_mode != "voxcpm":
+                if DraftTTSEngine is None:
+                    raise RuntimeError("Draft TTS engine tidak bisa diimport.")
+                target_voice = "id-ID-GadisNeural" if self.tts_mode == "draft_female" else "id-ID-ArdiNeural"
+                if self.engine is None or not isinstance(self.engine, DraftTTSEngine) or self.engine.voice != target_voice:
+                    self.engine = DraftTTSEngine(voice=target_voice)
+                effective_ref = None
+                transcript = None
+            else:
+                if VoxCPMEngine is None:
+                    raise RuntimeError("VoxCPM engine tidak bisa diimport.")
+                effective_ref = str(
+                    prepare_clean_voice_reference(self.reference_path, clean_audio=self.clean_reference)
+                )
+                if self.engine is None:
+                    self.engine = VoxCPMEngine()
+                transcript = self.reference_transcript.strip() if self.ultimate_clone else None
+
             if self.engine.model is None:
                 self.engine_loading.emit()
                 self.engine.load()
             self.engine_loaded.emit(self.engine)
 
-            os.makedirs(os.path.dirname(self.out_wav), exist_ok=True)
-            transcript = self.reference_transcript.strip() if self.ultimate_clone else None
+            out_parent = os.path.dirname(self.out_wav)
+            if out_parent:
+                os.makedirs(out_parent, exist_ok=True)
             self.engine.generate(
                 text=_TEST_SENTENCE,
-                reference_wav=self.reference_path,
+                reference_wav=effective_ref,
                 reference_transcript=transcript,
                 output_wav=self.out_wav,
-                cfg_value=2.0,
+                cfg_value=self.cfg_value,
                 inference_timesteps=self.inference_timesteps,
+                seed=self.seed,
                 retry_badcase=True,
                 retry_badcase_max_times=2,
                 trim_silence=self.trim_silence,
+                normalize_id_text=self.normalize_id_text,
+                glossary=self.glossary,
                 stop_event=self.stop_event,
             )
             postprocess_audio_file(self.out_wav, speed=self.speed, normalize_lufs=self.normalize_lufs)
@@ -716,6 +788,46 @@ class EditDialog(QDialog):
         super().accept()
 
 
+class GlossaryDialog(QDialog):
+    """Modal editor for custom pronunciation glossary saved to .jimat_glossary.json."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Kamus Pelafalan")
+        self.resize(560, 380)
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            "Format per baris: kata = pelafalan (contoh: AI = e ai, RTX = ar ti eks)"
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:12px;")
+        layout.addWidget(info)
+
+        self.editor = QTextEdit()
+        self.editor.setFont(monospace_font(10))
+        existing = load_glossary()
+        self.editor.setPlainText("\n".join(f"{k} = {v}" for k, v in existing.items()))
+        layout.addWidget(self.editor)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def accept(self):
+        parsed: dict[str, str] = {}
+        for raw_line in self.editor.toPlainText().splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            ks, vs = k.strip(), v.strip()
+            if ks and vs:
+                parsed[ks] = vs
+        save_glossary(parsed)
+        super().accept()
+
+
 class VoiceTab(QWidget):
     """Tab 3: JIMAT BUNSHIN - Voice Over synthesis with optimized VoxCPM2 FIXED10 engine."""
 
@@ -734,6 +846,7 @@ class VoiceTab(QWidget):
         self.paused = False
         self.stopped = False
         self.shared_engine = None
+        self._draft_engine = None
         self.worker_thread: QThread | None = None
         self.worker: GenerationWorker | None = None
         self._test_thread: QThread | None = None
@@ -744,6 +857,9 @@ class VoiceTab(QWidget):
         self._latest_segments: list[TimestampSegment] = []
         self._latest_outro: str = ""
         self._active_part_pct = 0
+        self._run_started_at: float = 0.0
+        self._run_done_count: int = 0
+        self._run_target_count: int = 0
         self._build_ui()
 
     def _hint_label(self, text: str) -> QLabel:
@@ -786,7 +902,7 @@ class VoiceTab(QWidget):
         self.test_voice_btn.clicked.connect(self.run_test_voice)
         rtop.addWidget(self.test_voice_btn)
 
-        choose = AnimatedButton("Pilih WAV", icon_name="open", variant="secondary")
+        choose = AnimatedButton("Pilih Audio Ref", icon_name="open", variant="secondary")
         choose.clicked.connect(self.choose_reference)
         rtop.addWidget(choose)
         rl.addLayout(rtop)
@@ -815,6 +931,39 @@ class VoiceTab(QWidget):
         ref_opts.addWidget(self.trim_silence_chk)
         ref_opts.addStretch()
         rl.addLayout(ref_opts)
+
+        ref_opts2 = QHBoxLayout()
+        ref_opts2.setSpacing(14)
+        ref_opts2.addWidget(QLabel("Engine TTS:"))
+        self.tts_engine_combo = QComboBox()
+        self.tts_engine_combo.addItem("VoxCPM2 (Cloning Final)", "voxcpm")
+        self.tts_engine_combo.addItem("Draft Kilat — Pria (Ardi)", "draft_male")
+        self.tts_engine_combo.addItem("Draft Kilat — Wanita (Gadis)", "draft_female")
+        self.tts_engine_combo.setToolTip(
+            "Pilih VoxCPM2 untuk suara cloning final, atau Draft Kilat (tanpa GPU/reference) untuk cek timing cepat."
+        )
+        ref_opts2.addWidget(self.tts_engine_combo)
+
+        self.clean_reference_chk = QCheckBox("Auto-Clean Ref")
+        self.clean_reference_chk.setChecked(True)
+        self.clean_reference_chk.setToolTip(
+            "Bersihkan noise rendah, pangkas hening awal, dan samakan kenyaringan audio reference ke -18 LUFS."
+        )
+        ref_opts2.addWidget(self.clean_reference_chk)
+
+        self.normalize_id_chk = QCheckBox("Normalisasi Teks ID")
+        self.normalize_id_chk.setChecked(True)
+        self.normalize_id_chk.setToolTip(
+            "Ubah angka, tahun, mata uang (Rp/$), persentase, dan singkatan umum menjadi pelafalan bahasa Indonesia."
+        )
+        ref_opts2.addWidget(self.normalize_id_chk)
+
+        glossary_btn = AnimatedButton("Kamus Pelafalan", variant="ghost", compact=True)
+        glossary_btn.setToolTip("Atur pelafalan khusus kata/istilah (contoh: AI = e ai).")
+        glossary_btn.clicked.connect(self.open_glossary_dialog)
+        ref_opts2.addWidget(glossary_btn)
+        ref_opts2.addStretch()
+        rl.addLayout(ref_opts2)
 
         rl.addWidget(
             self._hint_label(
@@ -874,6 +1023,23 @@ class VoiceTab(QWidget):
         self.include_outro.setChecked(False)
         controls.addWidget(self.include_outro)
 
+        controls.addWidget(QLabel("CFG:"))
+        self.cfg_spin = QDoubleSpinBox()
+        self.cfg_spin.setRange(1.0, 3.5)
+        self.cfg_spin.setSingleStep(0.1)
+        self.cfg_spin.setDecimals(1)
+        self.cfg_spin.setValue(2.0)
+        self.cfg_spin.setToolTip("Classifier-Free Guidance scale (default 2.0; lebih tinggi = lebih patuh teks/ekspresif).")
+        controls.addWidget(self.cfg_spin)
+
+        controls.addWidget(QLabel("Seed:"))
+        self.seed_spin = QSpinBox()
+        self.seed_spin.setRange(-1, 999999)
+        self.seed_spin.setValue(-1)
+        self.seed_spin.setSpecialValueText("Acak")
+        self.seed_spin.setToolTip("Seed acak (-1 = Acak) untuk hasil suara yang konsisten saat diulang.")
+        controls.addWidget(self.seed_spin)
+
         controls.addWidget(QLabel("Speed VO:"))
         self.speed_combo = QComboBox()
         speed_options = [
@@ -912,6 +1078,10 @@ class VoiceTab(QWidget):
         self.overall_label.setObjectName("Overview")
         top.addWidget(self.overall_label)
         top.addStretch()
+        self.eta_label = QLabel("")
+        self.eta_label.setFont(monospace_font(9))
+        self.eta_label.setStyleSheet(f"color:{PALETTE['text_muted']}; margin-right:10px;")
+        top.addWidget(self.eta_label)
         self.stats = QLabel("SELESAI 0  |  PROSES 0  |  MENUNGGU 0  |  GAGAL 0")
         self.stats.setStyleSheet(f"color:{PALETTE['text_muted']};")
         top.addWidget(self.stats)
@@ -989,10 +1159,16 @@ class VoiceTab(QWidget):
 
     def choose_reference(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Pilih reference WAV", self.default_assets_dir, "WAV (*.wav)"
+            self,
+            "Pilih Audio Reference",
+            self.default_assets_dir,
+            "Audio / Video (*.wav *.mp3 *.m4a *.flac *.ogg *.aac *.opus *.wma *.mp4 *.mkv *.mov);;Semua File (*.*)",
         )
         if path:
             self.set_reference(path)
+
+    def open_glossary_dialog(self):
+        GlossaryDialog(self).exec()
 
     def play_reference(self):
         if not self.reference_path or not os.path.isfile(self.reference_path):
@@ -1133,10 +1309,15 @@ class VoiceTab(QWidget):
         self.update_overview()
 
     def edit_part(self, part):
+        old_text = part.text
         dlg = EditDialog(part, self)
         if dlg.exec():
+            if part.text != old_text:
+                part.status = "MENUNGGU"
+                part.progress = 0
+                part.output = ""
+                part.error = ""
             self._refresh_single_card(part)
-            self.project_save_requested.emit()
             self.vo_updated.emit()
 
     def open_wav(self, part):
@@ -1157,13 +1338,30 @@ class VoiceTab(QWidget):
         self.overall_label.setText(f"{done} / {total} PART SELESAI")
         self.overall_bar.setValue(percent)
         self.stats.setText(f"SELESAI {done}  |  PROSES {proc}  |  MENUNGGU {wait}  |  GAGAL {fail}")
+        if self._run_started_at > 0 and self._run_target_count > 0:
+            elapsed = max(0.0, time.monotonic() - self._run_started_at)
+            if self._run_done_count > 0:
+                avg = elapsed / self._run_done_count
+                rem = max(0, self._run_target_count - self._run_done_count)
+                eta = max(0, int(round(avg * rem)))
+                self.eta_label.setText(f"Elapsed: {int(elapsed)}s | ETA: ~{eta}s")
+            else:
+                self.eta_label.setText(f"Elapsed: {int(elapsed)}s | ETA: ~--s")
+
+    def _tts_mode(self) -> str:
+        return str(self.tts_engine_combo.currentData() or "voxcpm") if hasattr(self, "tts_engine_combo") else "voxcpm"
 
     def ensure_engine(self):
+        mode = self._tts_mode()
+        if mode != "voxcpm":
+            if DraftTTSEngine is None:
+                raise RuntimeError("Draft TTS engine tidak bisa diimport.")
+            return
         if VoxCPMEngine is None:
             raise RuntimeError("VoxCPM engine tidak bisa diimport. Pastikan dependency dan engine tersedia.")
         if not self.reference_path:
             raise RuntimeError("Pilih reference WAV terlebih dahulu.")
-        if self.ultimate_clone and not self.transcript.toPlainText().strip():
+        if self.ultimate_clone.isChecked() and not self.transcript.toPlainText().strip():
             raise RuntimeError("Ultimate Cloning aktif, jadi transcript reference wajib diisi.")
 
     def _is_generation_running(self):
@@ -1180,13 +1378,21 @@ class VoiceTab(QWidget):
             QMessageBox.critical(self, "Tidak bisa Test Suara", str(exc))
             return
 
-        out_dir = self.output_dir or os.path.dirname(self.reference_path)
+        out_dir = (
+            self.output_dir
+            or (os.path.dirname(self.reference_path) if self.reference_path else "")
+            or self.default_assets_dir
+            or os.getcwd()
+        )
         preview_wav = os.path.join(out_dir, "_voice_test_preview.wav")
         self.stop_event.clear()
         self.test_voice_btn.setEnabled(False)
         self.test_voice_btn.setText("Mengetes...")
         self.generate_all_btn.setEnabled(False)
 
+        tts_mode = self._tts_mode()
+        raw_seed = int(self.seed_spin.value())
+        test_seed = None if raw_seed < 0 else raw_seed
         self._test_thread = QThread()
         self._test_worker = VoiceTestWorker(
             reference_path=self.reference_path,
@@ -1198,7 +1404,13 @@ class VoiceTab(QWidget):
             normalize_lufs=self.normalize_lufs.isChecked(),
             trim_silence=self.trim_silence_chk.isChecked(),
             stop_event=self.stop_event,
-            engine=self.shared_engine,
+            clean_reference=self.clean_reference_chk.isChecked(),
+            normalize_id_text=self.normalize_id_chk.isChecked(),
+            glossary=load_glossary(),
+            cfg_value=float(self.cfg_spin.value()),
+            seed=test_seed,
+            tts_mode=tts_mode,
+            engine=(self.shared_engine if tts_mode == "voxcpm" else None),
         )
         self._test_worker.moveToThread(self._test_thread)
         self._test_thread.started.connect(self._test_worker.run)
@@ -1231,7 +1443,18 @@ class VoiceTab(QWidget):
         if self._is_generation_running():
             return
         if part.status == "SELESAI" and part.output and os.path.exists(part.output):
-            return
+            reply = QMessageBox.question(
+                self,
+                "Generate Ulang?",
+                f"{part.file_stem}.wav sudah ada. Generate ulang?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            part.status = "MENUNGGU"
+            part.progress = 0
+            part.error = ""
         self._start_generation(run_all=False, single_part=part)
 
     def generate_all(self):
@@ -1256,6 +1479,27 @@ class VoiceTab(QWidget):
         self.pause_event.clear()
         self.stop_event.clear()
 
+        if run_all:
+            target_count = sum(
+                1
+                for p in self.parts
+                if not (p.status == "SELESAI" and p.output and os.path.exists(p.output))
+            )
+        elif single_part is not None:
+            target_count = 1
+        else:
+            target_count = 0
+        self._run_started_at = time.monotonic()
+        self._run_done_count = 0
+        self._run_target_count = target_count
+
+        raw_seed = int(self.seed_spin.value())
+        if raw_seed < 0:
+            seed_val = random.randint(1, 999999) if single_part is not None else None
+        else:
+            seed_val = raw_seed
+
+        tts_mode = self._tts_mode()
         self.worker_thread = QThread()
         self.worker = GenerationWorker(
             parts=self.parts,
@@ -1271,7 +1515,13 @@ class VoiceTab(QWidget):
             inference_timesteps=int(self.steps_spin.value()),
             normalize_lufs=self.normalize_lufs.isChecked(),
             trim_silence=self.trim_silence_chk.isChecked(),
-            engine=self.shared_engine,
+            clean_reference=self.clean_reference_chk.isChecked(),
+            normalize_id_text=self.normalize_id_chk.isChecked(),
+            glossary=load_glossary(),
+            cfg_value=float(self.cfg_spin.value()),
+            seed=seed_val,
+            tts_mode=tts_mode,
+            engine=(self.shared_engine if tts_mode == "voxcpm" else None),
         )
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.started.connect(self.worker.run)
@@ -1284,15 +1534,24 @@ class VoiceTab(QWidget):
         self.worker.finished.connect(self.worker_thread.quit)
         self.worker_thread.finished.connect(self._cleanup_worker)
         self._set_generation_ui(True)
+        self.update_overview()
         self.worker_thread.start()
 
     def _on_engine_loading(self):
-        self.engine_badge.setText("Engine: Memuat VoxCPM2...")
+        mode = self._tts_mode()
+        msg = "Engine: Memuat Draft TTS..." if mode != "voxcpm" else "Engine: Memuat VoxCPM2..."
+        self.engine_badge.setText(msg)
         self.engine_badge.setStyleSheet(f"color:{PALETTE['warning']}; font-weight:700; margin-right:6px;")
 
     def _on_engine_loaded(self, engine):
-        self.shared_engine = engine
         env = engine.check_environment()
+        if env.get("device") == "draft":
+            self._draft_engine = engine
+            dtype = str(env.get("dtype", "Edge-TTS id-ID"))
+            self.engine_badge.setText(f"Engine: Siap | DRAFT ({dtype})")
+            self.engine_badge.setStyleSheet(f"color:{PALETTE['success']}; font-weight:700; margin-right:6px;")
+            return
+        self.shared_engine = engine
         dev = str(env.get("device", "cpu")).upper()
         dtype = str(env.get("dtype", "float32"))
         if env.get("cuda_available"):
@@ -1319,6 +1578,7 @@ class VoiceTab(QWidget):
     def _on_worker_part_update(self, part):
         if part.status in ("SELESAI", "GAGAL", "STOP"):
             self._active_part_pct = 0
+            self._run_done_count += 1
         self._refresh_single_card(part)
         self.vo_updated.emit()
 
@@ -1329,6 +1589,12 @@ class VoiceTab(QWidget):
         self.paused = False
         self._active_part_pct = 0
         self.stopped = self.stop_event.is_set()
+        if self._run_started_at > 0:
+            elapsed = max(0, int(time.monotonic() - self._run_started_at))
+            self.eta_label.setText(f"Elapsed: {elapsed}s | ETA: ~0s")
+        self._run_started_at = 0.0
+        self._run_done_count = 0
+        self._run_target_count = 0
         self._set_generation_ui(False)
         self.update_overview()
         self.vo_updated.emit()

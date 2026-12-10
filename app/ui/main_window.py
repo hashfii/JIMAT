@@ -89,7 +89,7 @@ class SkinBackground(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JIMAT STUDIO V4.4 | Alur Produksi Recap Video & VO")
+        self.setWindowTitle("JIMAT STUDIO V4.6 | Alur Produksi Recap Video & VO")
         self.resize(1340, 910)
 
         self.shared_assets_dir = get_shared_assets_dir()
@@ -98,6 +98,7 @@ class MainWindow(QMainWindow):
         self.video_duration_sec: float | None = None
         self.capcut_project_dir = str(get_default_capcut_root())
         self.decoration_path = ""
+        self.current_project_file: str = ""
         self.segments: list[TimestampSegment] = []
         self.validation = ValidationResult(False, [], [], "Belum diekstrak.")
 
@@ -133,7 +134,7 @@ class MainWindow(QMainWindow):
         title_box.setSpacing(1)
         title = QLabel("JIMAT STUDIO")
         title.setObjectName("AppTitle")
-        sub = QLabel("Alur Terpadu v4.4: Input Media, Validasi Timestamp, Pemotongan Dual-Mode, Voice Over, dan Paket CapCut")
+        sub = QLabel("Alur Terpadu v4.6: Input Media, Validasi Timestamp, Pemotongan Dual-Mode, Voice Over, dan Paket CapCut")
         sub.setObjectName("Subtitle")
         title_box.addWidget(title)
         title_box.addWidget(sub)
@@ -242,8 +243,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._save_user_settings()
+        if hasattr(self.timestamp_tab, "shutdown_background_tasks"):
+            self.timestamp_tab.shutdown_background_tasks()
         self.video_tab.shutdown_background_tasks()
         self.voice_tab.shutdown_background_tasks()
+        self.capcut_tab.shutdown_background_tasks()
         super().closeEvent(event)
 
     def _setup_shortcuts(self):
@@ -266,6 +270,69 @@ class MainWindow(QMainWindow):
     def _shortcut_undo(self):
         if self.tabs.currentIndex() == 0 and not self.timestamp_tab.raw_script_edit.hasFocus():
             self.timestamp_tab.undo_last()
+
+    def _apply_video_workers(self, workers_val: int):
+        if hasattr(self.video_tab, "apply_saved_workers"):
+            self.video_tab.apply_saved_workers(workers_val)
+        else:
+            self.video_tab._user_edited_workers = True
+            self.video_tab.workers_spin.blockSignals(True)
+            self.video_tab.workers_spin.setValue(workers_val)
+            self.video_tab.workers_spin.blockSignals(False)
+
+    def _restore_video_phase3_settings(self, src: dict):
+        if "mirror" in src and hasattr(self.video_tab, "mirror_chk"):
+            self.video_tab.mirror_chk.setChecked(bool(src["mirror"]))
+        if "zoom_pct" in src and hasattr(self.video_tab, "zoom_spin"):
+            self.video_tab.zoom_spin.setValue(int(src["zoom_pct"]))
+        if "auto_crop_bars" in src and hasattr(self.video_tab, "auto_crop_chk"):
+            self.video_tab.auto_crop_chk.setChecked(bool(src["auto_crop_bars"]))
+        if "vertical_916" in src and hasattr(self.video_tab, "vertical_916_chk"):
+            self.video_tab.vertical_916_chk.setChecked(bool(src["vertical_916"]))
+        if "auto_reencode_short_full" in src and hasattr(self.video_tab, "reencode_short_full_chk"):
+            self.video_tab.reencode_short_full_chk.setChecked(bool(src["auto_reencode_short_full"]))
+
+    def _collect_video_phase3_settings(self) -> dict:
+        out: dict = {}
+        if hasattr(self.video_tab, "mirror_chk"):
+            out["mirror"] = self.video_tab.mirror_chk.isChecked()
+        if hasattr(self.video_tab, "zoom_spin"):
+            out["zoom_pct"] = int(self.video_tab.zoom_spin.value())
+        if hasattr(self.video_tab, "auto_crop_chk"):
+            out["auto_crop_bars"] = self.video_tab.auto_crop_chk.isChecked()
+        if hasattr(self.video_tab, "vertical_916_chk"):
+            out["vertical_916"] = self.video_tab.vertical_916_chk.isChecked()
+        if hasattr(self.video_tab, "reencode_short_full_chk"):
+            out["auto_reencode_short_full"] = self.video_tab.reencode_short_full_chk.isChecked()
+        return out
+
+    def _restore_voice_phase2_settings(self, src: dict):
+        if "clean_reference" in src and hasattr(self.voice_tab, "clean_reference_chk"):
+            self.voice_tab.clean_reference_chk.setChecked(bool(src["clean_reference"]))
+        if "normalize_id_text" in src and hasattr(self.voice_tab, "normalize_id_chk"):
+            self.voice_tab.normalize_id_chk.setChecked(bool(src["normalize_id_text"]))
+        if "cfg_value" in src and hasattr(self.voice_tab, "cfg_spin"):
+            self.voice_tab.cfg_spin.setValue(float(src["cfg_value"]))
+        if "seed" in src and hasattr(self.voice_tab, "seed_spin"):
+            self.voice_tab.seed_spin.setValue(int(src["seed"]))
+        if "tts_engine_mode" in src and hasattr(self.voice_tab, "tts_engine_combo"):
+            t_idx = self.voice_tab.tts_engine_combo.findData(str(src["tts_engine_mode"]))
+            if t_idx >= 0:
+                self.voice_tab.tts_engine_combo.setCurrentIndex(t_idx)
+
+    def _collect_voice_phase2_settings(self) -> dict:
+        out: dict = {}
+        if hasattr(self.voice_tab, "clean_reference_chk"):
+            out["clean_reference"] = self.voice_tab.clean_reference_chk.isChecked()
+        if hasattr(self.voice_tab, "normalize_id_chk"):
+            out["normalize_id_text"] = self.voice_tab.normalize_id_chk.isChecked()
+        if hasattr(self.voice_tab, "cfg_spin"):
+            out["cfg_value"] = float(self.voice_tab.cfg_spin.value())
+        if hasattr(self.voice_tab, "seed_spin"):
+            out["seed"] = int(self.voice_tab.seed_spin.value())
+        if hasattr(self.voice_tab, "tts_engine_combo"):
+            out["tts_engine_mode"] = str(self.voice_tab.tts_engine_combo.currentData() or "voxcpm")
+        return out
 
     def _apply_saved_settings(self):
         cfg = load_settings()
@@ -292,9 +359,7 @@ class MainWindow(QMainWindow):
                 if e_idx >= 0:
                     self.video_tab.encoder_combo.setCurrentIndex(e_idx)
                 if "workers" in vs:
-                    self.video_tab.workers_spin.blockSignals(True)
-                    self.video_tab.workers_spin.setValue(int(vs["workers"]))
-                    self.video_tab.workers_spin.blockSignals(False)
+                    self._apply_video_workers(int(vs["workers"]))
                 if "fast_copy_full" in vs:
                     self.video_tab.fast_copy_full.setChecked(bool(vs["fast_copy_full"]))
                 if "mute_310" in vs:
@@ -303,6 +368,9 @@ class MainWindow(QMainWindow):
                     self.video_tab.auto_fit_vo.setChecked(bool(vs["auto_fit_vo"]))
                 if "hwaccel_decode" in vs:
                     self.video_tab.hwaccel_decode_chk.setChecked(bool(vs["hwaccel_decode"]))
+                if "overwrite" in vs and hasattr(self.video_tab, "overwrite_chk"):
+                    self.video_tab.overwrite_chk.setChecked(bool(vs["overwrite"]))
+                self._restore_video_phase3_settings(vs)
 
             vo = cfg.get("voice", {})
             if isinstance(vo, dict):
@@ -327,6 +395,7 @@ class MainWindow(QMainWindow):
                     s_idx = self.voice_tab.speed_combo.findData(float(vo["speed_rate"]))
                     if s_idx >= 0:
                         self.voice_tab.speed_combo.setCurrentIndex(s_idx)
+                self._restore_voice_phase2_settings(vo)
         except Exception:
             pass
 
@@ -347,6 +416,12 @@ class MainWindow(QMainWindow):
                     "mute_310": self.video_tab.mute_310.isChecked(),
                     "auto_fit_vo": self.video_tab.auto_fit_vo.isChecked(),
                     "hwaccel_decode": self.video_tab.hwaccel_decode_chk.isChecked(),
+                    "overwrite": (
+                        self.video_tab.overwrite_chk.isChecked()
+                        if hasattr(self.video_tab, "overwrite_chk")
+                        else False
+                    ),
+                    **self._collect_video_phase3_settings(),
                 },
                 "voice": {
                     "reference_path": self.voice_tab.reference_path,
@@ -358,6 +433,7 @@ class MainWindow(QMainWindow):
                     "normalize_lufs": self.voice_tab.normalize_lufs.isChecked(),
                     "trim_silence": self.voice_tab.trim_silence_chk.isChecked(),
                     "speed_rate": float(self.voice_tab.speed_combo.currentData() or 1.0),
+                    **self._collect_voice_phase2_settings(),
                 },
             }
             save_settings(payload)
@@ -493,6 +569,17 @@ class MainWindow(QMainWindow):
             take_sec=float(self.video_tab.take_spin.value()),
             skip_sec=float(self.video_tab.skip_spin.value()),
         )
+        if hasattr(self.timestamp_tab, "set_video_path"):
+            self.timestamp_tab.set_video_path(self.video_path)
+        self.video_tab.set_context(
+            segments=self.segments,
+            validation=self.validation,
+            video_path=self.video_path,
+            output_dir=self._video_out_dir(),
+            audio_dir=self._audio_out_dir(),
+            vo_speed=float(self.voice_tab.speed_combo.currentData() or 1.0),
+        )
+        self._refresh_capcut_and_stepper()
         self._update_assets_info()
 
     def _on_video_selected(self, index: int):
@@ -533,7 +620,7 @@ class MainWindow(QMainWindow):
             if self.video_combo.findData(str(p)) < 0:
                 self.video_combo.addItem(p.name, str(p))
             self.video_combo.setCurrentIndex(self.video_combo.findData(str(p)))
-        elif p.suffix.lower() == ".wav":
+        elif p.suffix.lower() in (".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".wma"):
             self.voice_tab.set_reference(str(p))
         else:
             self.load_script_file(str(p), silent=False)
@@ -629,6 +716,7 @@ class MainWindow(QMainWindow):
             take_sec=float(self.video_tab.take_spin.value()),
             skip_sec=float(self.video_tab.skip_spin.value()),
             speed=float(self.voice_tab.speed_combo.currentData() or 1.0),
+            encoder=str(self.video_tab.encoder_combo.currentData() or "auto"),
         )
         self._update_stepper()
 
@@ -687,11 +775,17 @@ class MainWindow(QMainWindow):
         )
 
     def save_project(self, silent=False):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Simpan Project", "jimat_studio_project.json", "Project (*.json)"
-        )
-        if not path:
-            return
+        if silent:
+            if not self.current_project_file:
+                return
+            path = self.current_project_file
+        else:
+            default_target = self.current_project_file or "jimat_studio_project.json"
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Simpan Project", default_target, "Project (*.json)"
+            )
+            if not path:
+                return
         data = {
             "schema_version": 4,
             "script_path": self.script_path,
@@ -713,6 +807,12 @@ class MainWindow(QMainWindow):
                 "mute_310": self.video_tab.mute_310.isChecked(),
                 "auto_fit_vo": self.video_tab.auto_fit_vo.isChecked(),
                 "hwaccel_decode": self.video_tab.hwaccel_decode_chk.isChecked(),
+                "overwrite": (
+                    self.video_tab.overwrite_chk.isChecked()
+                    if hasattr(self.video_tab, "overwrite_chk")
+                    else False
+                ),
+                **self._collect_video_phase3_settings(),
             },
             "reference_path": self.voice_tab.reference_path,
             "reference_transcript": self.voice_tab.transcript.toPlainText(),
@@ -725,11 +825,13 @@ class MainWindow(QMainWindow):
             "normalize_lufs": self.voice_tab.normalize_lufs.isChecked(),
             "trim_silence": self.voice_tab.trim_silence_chk.isChecked(),
             "speed_rate": float(self.voice_tab.speed_combo.currentData() or 1.0),
+            **self._collect_voice_phase2_settings(),
             "script": self.voice_tab.script.toPlainText(),
             "parts": [p.__dict__ for p in self.voice_tab.parts],
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        self.current_project_file = path
         if not silent:
             QMessageBox.information(self, "Tersimpan", "Project JIMAT STUDIO berhasil disimpan.")
 
@@ -739,11 +841,14 @@ class MainWindow(QMainWindow):
             return
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        self.current_project_file = path
 
         self.script_path = data.get("script_path", self.script_path)
         self.video_path = data.get("video_path", self.video_path)
         if self.video_path:
             self.video_duration_sec = probe_video_duration(self.video_path)
+            if hasattr(self.timestamp_tab, "set_video_path"):
+                self.timestamp_tab.set_video_path(self.video_path)
         self.capcut_project_dir = data.get("capcut_project_dir", self.capcut_project_dir)
 
         self.decoration_path = data.get("decoration_path", "")
@@ -759,7 +864,7 @@ class MainWindow(QMainWindow):
             if p_idx >= 0:
                 self.video_tab.preset_combo.setCurrentIndex(p_idx)
             if "workers" in vs:
-                self.video_tab.workers_spin.setValue(int(vs.get("workers", 2)))
+                self._apply_video_workers(int(vs.get("workers", 2)))
             e_idx = self.video_tab.encoder_combo.findData(vs.get("encoder", "auto"))
             if e_idx >= 0:
                 self.video_tab.encoder_combo.setCurrentIndex(e_idx)
@@ -769,6 +874,9 @@ class MainWindow(QMainWindow):
                 self.video_tab.auto_fit_vo.setChecked(bool(vs.get("auto_fit_vo", True)))
             if "hwaccel_decode" in vs:
                 self.video_tab.hwaccel_decode_chk.setChecked(bool(vs.get("hwaccel_decode", True)))
+            if "overwrite" in vs and hasattr(self.video_tab, "overwrite_chk"):
+                self.video_tab.overwrite_chk.setChecked(bool(vs.get("overwrite", False)))
+            self._restore_video_phase3_settings(vs)
 
         self.voice_tab.set_reference(data.get("reference_path", ""))
         self.voice_tab.transcript.setPlainText(data.get("reference_transcript", ""))
@@ -785,6 +893,7 @@ class MainWindow(QMainWindow):
         speed_rate = float(data.get("speed_rate", 1.0))
         s_idx = self.voice_tab.speed_combo.findData(speed_rate)
         self.voice_tab.speed_combo.setCurrentIndex(s_idx if s_idx >= 0 else 3)
+        self._restore_voice_phase2_settings(data)
         self.voice_tab.script.setPlainText(data.get("script", ""))
 
         loaded_parts = []

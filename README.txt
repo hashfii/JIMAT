@@ -260,6 +260,33 @@ LANGKAH 6 - EDITING FINAL DI CAPCUT
 7. UPDATE LOGS
 ================================================================================
 
+[v4.6] - 2026-12-11
+- Perbaikan Bug & Celah Tersembunyi:
+  - Voice Over: edit teks part mereset status ke MENUNGGU tanpa popup Save File
+    berulang; konfirmasi generate ulang jika .wav sudah SELESAI; marker [PAUSE:x]
+    di awal/akhir narasi tidak lagi terpotong auto-trim silence.
+  - Subtitle .SRT anti-tumpang tindih saat durasi VO > durasi klip video.
+  - Pergantian film di dropdown langsung memperbarui Tab Video & Tab CapCut;
+    setelan Workers tersimpan terlindungi dari overwrite deteksi GPU; tersedia
+    opsi "Timpa klip lama (Overwrite)"; header V4.6; save_project(silent=True)
+    aman tanpa popup dialog bila belum ada path project.
+- Prioritas Tinggi (Master Track CapCut, Rough-Cut & Kualitas VO):
+  - Export Master VO (.WAV): menggabungkan seluruh VO ke 1 file
+    CAPCUT_MASTER_VO.wav sesuai slot timeline (anti-drift, slot _VISUAL hening).
+  - Render Rough-Cut (.MP4): render preview CAPCUT_ROUGH_CUT.mp4 lengkap dengan
+    progress bar & Stop Render (video + Master VO + audio dialog klip UTUH).
+  - Referensi Audio/Video Universal (.mp3/.m4a/.flac/.ogg/.aac/.opus/.wma/.mp4/
+    .mkv/.mov) dengan Auto-Clean Ref FFmpeg (highpass, trim, loudnorm).
+  - Normalisasi Teks Bahasa Indonesia (Rp/$/%/angka/tahun/singkatan), Kamus
+    Pelafalan (glossary), pemecahan klausa cerdas, kontrol CFG/Seed, & ETA VO.
+- Prioritas Menengah (Anti-Copyright, Preview Adegan, Draft TTS & Tests):
+  - Filter JIMAT 310: Mirror (Flip H), Zoom (100-115%), Auto-Crop Bar Hitam,
+    9:16 Shorts/Reels, dan Presisi UTUH <5s (re-encode akurat frame).
+  - Preview Adegan async (thumbnail Start & End) di Tab Timestamp.
+  - Mode Draft Kilat TTS (Ardi/Gadis via Edge-TTS dengan fallback Windows SAPI
+    offline) tanpa perlu audio referensi atau GPU.
+  - Suite pengujian otomatis unittest di folder tests/.
+
 [v4.5] - 2026-12-10
 - Auto-Fit 3/10 >= Durasi VO (video_cutter.py & video_tab.py):
   Otomatis mengecilkan jeda skip pada Part 3/10 yang videonya lebih pendek dari

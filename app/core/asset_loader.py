@@ -1,5 +1,7 @@
+import os
 from pathlib import Path
 import re
+import subprocess
 
 from core.document_reader import (
     SUPPORTED_DOCUMENT_EXTENSIONS,
@@ -20,7 +22,8 @@ WORKSPACE_ASSETS_DIR = INPUT_ROOT
 
 SCRIPT_EXTENSIONS = SUPPORTED_DOCUMENT_EXTENSIONS
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi"}
-AUDIO_EXTENSIONS = {".wav"}
+AUDIO_EXTENSIONS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".opus", ".wma", ".mp4", ".mkv", ".mov"}
+_VIDEO_REF_EXTENSIONS = {".mp4", ".mkv", ".mov"}
 
 
 def get_input_root() -> Path:
@@ -104,9 +107,108 @@ def list_video_files(assets_dir: Path | None = None) -> list[Path]:
 
 
 def list_audio_reference_files(assets_dir: Path | None = None) -> list[Path]:
-    """List reference audio files (.wav) from 01_INPUT/voice_ref and 01_INPUT."""
+    """List reference audio/video files from 01_INPUT/voice_ref and 01_INPUT, true audio first."""
     base = Path(assets_dir) if assets_dir is not None else get_input_root()
-    return _scan_dirs_by_extensions([base / "voice_ref", base], AUDIO_EXTENSIONS)
+    files = _scan_dirs_by_extensions([base / "voice_ref", base], AUDIO_EXTENSIONS)
+    return sorted(
+        files,
+        key=lambda p: (
+            1 if p.suffix.lower() in _VIDEO_REF_EXTENSIONS else 0,
+            0 if p.suffix.lower() == ".wav" else 1,
+            p.name.lower(),
+        ),
+    )
+
+
+def prepare_clean_voice_reference(
+    src_path: str | Path,
+    cache_dir: str | Path | None = None,
+    clean_audio: bool = True,
+) -> Path:
+    """Convert any supported audio/video reference into a cached 48 kHz mono pcm_s16le WAV."""
+    src = Path(src_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"File voice reference tidak ditemukan: {src}")
+
+    st = src.stat()
+    safe_stem = re.sub(r'[<>:"/\\|?*\s]+', "_", src.stem).strip("._") or "ref"
+    mode_tag = "clean" if clean_audio else "raw"
+    base_cache = Path(cache_dir) if cache_dir is not None else src.parent
+    ref_cache_dir = base_cache / "_ref_cache"
+    ref_cache_dir.mkdir(parents=True, exist_ok=True)
+    out_wav = ref_cache_dir / f"{safe_stem}_{st.st_mtime_ns}_{st.st_size}_{mode_tag}.wav"
+    if out_wav.is_file() and out_wav.stat().st_size > 256:
+        return out_wav
+
+    from core.video_cutter import find_ffmpeg
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        if src.suffix.lower() == ".wav":
+            return src
+        raise RuntimeError(
+            f"FFmpeg tidak ditemukan untuk mengonversi voice reference '{src.name}' ke WAV."
+        )
+
+    subproc_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    tmp_wav = out_wav.with_suffix(".tmp.wav")
+
+    def _run_convert(with_clean_filter: bool) -> bool:
+        cmd = [
+            ffmpeg,
+            "-nostdin",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vn",
+            "-sn",
+            "-dn",
+        ]
+        if with_clean_filter:
+            cmd.extend([
+                "-af",
+                "highpass=f=80,silenceremove=start_periods=1:start_silence=0.15:start_threshold=-45dB,loudnorm=I=-18:TP=-2.0:LRA=9",
+            ])
+        cmd.extend(["-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(tmp_wav)])
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=subproc_flags,
+                timeout=120,
+            )
+            return proc.returncode == 0 and tmp_wav.is_file() and tmp_wav.stat().st_size > 256
+        except Exception:
+            return False
+
+    try:
+        ok = False
+        if clean_audio:
+            ok = _run_convert(True)
+            if not ok and tmp_wav.exists():
+                try:
+                    tmp_wav.unlink()
+                except OSError:
+                    pass
+        if not ok:
+            ok = _run_convert(False)
+        if ok:
+            os.replace(tmp_wav, out_wav)
+            return out_wav
+    finally:
+        if tmp_wav.exists():
+            try:
+                tmp_wav.unlink()
+            except OSError:
+                pass
+
+    if src.suffix.lower() == ".wav":
+        return src
+    raise RuntimeError(f"Gagal mengonversi voice reference '{src.name}' ke WAV.")
 
 
 def load_script_with_format(path: str | Path) -> tuple[str, str]:

@@ -93,6 +93,9 @@ class VideoCutWorker(QObject):
         single_segment: TimestampSegment | None = None,
         pause_event: threading.Event | None = None,
         stop_event: threading.Event | None = None,
+        overwrite: bool = False,
+        video_filters: dict | None = None,
+        auto_reencode_short_full: bool = True,
     ):
         super().__init__()
         self.segments = segments
@@ -114,6 +117,9 @@ class VideoCutWorker(QObject):
         self.single_segment = single_segment
         self.pause_event = pause_event or threading.Event()
         self.stop_event = stop_event or threading.Event()
+        self.overwrite = bool(overwrite)
+        self.video_filters = dict(video_filters or {})
+        self.auto_reencode_short_full = bool(auto_reencode_short_full)
 
     def _wait_if_paused(self):
         while self.pause_event.is_set() and not self.stop_event.is_set():
@@ -126,7 +132,7 @@ class VideoCutWorker(QObject):
         if self.stop_event.is_set():
             return
         expected = os.path.join(self.output_dir, f"{seg.file_stem}.mp4")
-        if seg.status == "SELESAI" and os.path.exists(expected):
+        if not self.overwrite and seg.status == "SELESAI" and os.path.exists(expected):
             seg.output_video = expected
             self.clip_updated.emit(seg)
             return
@@ -151,6 +157,8 @@ class VideoCutWorker(QObject):
                 audio_dir=self.audio_dir,
                 vo_speed=self.vo_speed,
                 hwaccel_decode=self.hwaccel_decode,
+                video_filters=self.video_filters,
+                auto_reencode_short_full=self.auto_reencode_short_full,
                 pause_event=self.pause_event,
                 stop_event=self.stop_event,
                 progress_cb=lambda pct, s=seg: self.clip_progress.emit(s, pct),
@@ -177,7 +185,7 @@ class VideoCutWorker(QObject):
                     if self.stop_event.is_set():
                         break
                     expected = os.path.join(self.output_dir, f"{seg.file_stem}.mp4")
-                    if seg.status == "SELESAI" and os.path.exists(expected):
+                    if not self.overwrite and seg.status == "SELESAI" and os.path.exists(expected):
                         continue
                     self._process_one(seg)
             elif self.single_segment is not None:
@@ -326,8 +334,49 @@ class VideoTab(QWidget):
         self.hwaccel_decode_chk.setChecked(True)
         self.hwaccel_decode_chk.setToolTip("Gunakan decode hardware GPU (-hwaccel d3d11va / cuda) dengan fallback CPU otomatis.")
         row2.addWidget(self.hwaccel_decode_chk)
+
+        self.overwrite_chk = QCheckBox("Timpa klip lama (Overwrite)")
+        self.overwrite_chk.setChecked(False)
+        self.overwrite_chk.setToolTip(
+            "Potong ulang dan timpa file klip .mp4 yang sudah ada (berguna setelah mengubah Take/Skip, Auto-Fit, atau CRF)."
+        )
+        row2.addWidget(self.overwrite_chk)
         row2.addStretch()
         sl.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        row3.setSpacing(12)
+        self.mirror_chk = QCheckBox("Mirror (Flip H)")
+        self.mirror_chk.setChecked(False)
+        self.mirror_chk.setToolTip("Balik gambar secara horizontal (hflip).")
+        row3.addWidget(self.mirror_chk)
+
+        row3.addWidget(QLabel("Zoom:"))
+        self.zoom_spin = QSpinBox()
+        self.zoom_spin.setRange(100, 115)
+        self.zoom_spin.setSuffix("%")
+        self.zoom_spin.setValue(100)
+        self.zoom_spin.setToolTip("100% = nonaktif; 103-105% zoom tipis anti-copyright")
+        row3.addWidget(self.zoom_spin)
+
+        self.auto_crop_chk = QCheckBox("Auto-Crop Bar Hitam")
+        self.auto_crop_chk.setChecked(False)
+        self.auto_crop_chk.setToolTip("Deteksi dan potong bar hitam otomatis (cropdetect).")
+        row3.addWidget(self.auto_crop_chk)
+
+        self.vertical_916_chk = QCheckBox("9:16 Shorts/Reels")
+        self.vertical_916_chk.setChecked(False)
+        self.vertical_916_chk.setToolTip("Konversi rasio klip ke 9:16 (1080x1920) dengan latar blur.")
+        row3.addWidget(self.vertical_916_chk)
+
+        self.reencode_short_full_chk = QCheckBox("Presisi UTUH <5s")
+        self.reencode_short_full_chk.setChecked(True)
+        self.reencode_short_full_chk.setToolTip(
+            "Otomatis re-encode klip UTUH berdurasi <5 detik agar potongan tetap presisi frame."
+        )
+        row3.addWidget(self.reencode_short_full_chk)
+        row3.addStretch()
+        sl.addLayout(row3)
         root.addWidget(settings)
 
         # Overview & Action Bar
@@ -489,6 +538,15 @@ class VideoTab(QWidget):
         else:
             self.ffmpeg_badge.setText(f"{selected} (tanpa ffprobe)")
             self.ffmpeg_badge.setStyleSheet(f"color:{PALETTE['warning']}; font-weight:700;")
+
+    def apply_saved_workers(self, val: int):
+        """Apply saved worker count without letting background probe overwrite it."""
+        self._user_edited_workers = True
+        clamped = max(self.workers_spin.minimum(), min(self.workers_spin.maximum(), int(val)))
+        self.workers_spin.blockSignals(True)
+        self.workers_spin.setValue(clamped)
+        self.workers_spin.blockSignals(False)
+        self._update_gate_banner()
 
     def _on_workers_manual_change(self, _val: int):
         self._user_edited_workers = True
@@ -759,14 +817,19 @@ class VideoTab(QWidget):
             return
         if not self._validate_before_run():
             return
-        pending = [s for s in self.segments if s.enabled and s.status != "SELESAI"]
-        if not [s for s in self.segments if s.enabled]:
+        enabled = [s for s in self.segments if s.enabled]
+        if not enabled:
             QMessageBox.warning(self, "Tidak Ada Klip", "Belum ada segmen aktif untuk dipotong.")
             return
-        self._run_target_count = len(pending)
-        self._start_worker(run_all=True)
+        overwrite = self.overwrite_chk.isChecked()
+        if overwrite:
+            self._run_target_count = len(enabled)
+        else:
+            pending = [s for s in enabled if s.status != "SELESAI"]
+            self._run_target_count = len(pending)
+        self._start_worker(run_all=True, overwrite=overwrite)
 
-    def _start_worker(self, run_all: bool, single_segment: TimestampSegment | None = None):
+    def _start_worker(self, run_all: bool, single_segment: TimestampSegment | None = None, overwrite: bool = False):
         self.paused = False
         self.pause_event.clear()
         self.stop_event.clear()
@@ -777,6 +840,12 @@ class VideoTab(QWidget):
             self._run_target_count = 1
 
         self.worker_thread = QThread()
+        video_filters = {
+            "mirror": self.mirror_chk.isChecked(),
+            "zoom_pct": int(self.zoom_spin.value()),
+            "auto_crop_bars": self.auto_crop_chk.isChecked(),
+            "vertical_916": self.vertical_916_chk.isChecked(),
+        }
         self.worker = VideoCutWorker(
             segments=self.segments,
             video_path=self.video_path,
@@ -797,6 +866,9 @@ class VideoTab(QWidget):
             single_segment=single_segment,
             pause_event=self.pause_event,
             stop_event=self.stop_event,
+            overwrite=overwrite,
+            video_filters=video_filters,
+            auto_reencode_short_full=self.reencode_short_full_chk.isChecked(),
         )
         self.worker.moveToThread(self.worker_thread)
         self.worker_thread.started.connect(self.worker.run)

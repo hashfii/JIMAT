@@ -7,6 +7,7 @@ import numpy as np
 import soundfile as sf
 
 from core.pause_parser import parse_pause_markers
+from core.text_normalizer import apply_glossary, normalize_indonesian_tts
 
 _CPU_NEEDS_FP32_CACHE: bool | None = None
 
@@ -213,8 +214,10 @@ class VoxCPMEngine:
 
     @classmethod
     def _split_long_text(cls, text):
-        """Split long text into short, sentence-aware generation chunks."""
+        """Split long text into short, sentence- and clause-aware generation chunks."""
         text = re.sub(r"\s+", " ", str(text or "").strip())
+        if not text:
+            return []
         if cls._word_count(text) <= cls.SAFE_CHUNK_WORDS:
             return [text]
 
@@ -233,10 +236,22 @@ class VoxCPMEngine:
             words = sentence.split()
             if len(words) > cls.SAFE_CHUNK_WORDS:
                 flush()
-                for i in range(0, len(words), cls.SAFE_CHUNK_WORDS):
-                    piece = " ".join(words[i:i + cls.SAFE_CHUNK_WORDS]).strip()
-                    if piece:
-                        chunks.append(piece)
+                clauses = re.split(r"(?<=[,;:])\s+|(?<=[—–])\s*", sentence)
+                clauses = [c.strip() for c in clauses if c.strip()]
+                for clause in clauses:
+                    cwords = clause.split()
+                    if len(cwords) > cls.SAFE_CHUNK_WORDS:
+                        flush()
+                        for i in range(0, len(cwords), cls.SAFE_CHUNK_WORDS):
+                            piece = " ".join(cwords[i:i + cls.SAFE_CHUNK_WORDS]).strip()
+                            if piece:
+                                chunks.append(piece)
+                        continue
+                    if current and count + len(cwords) > cls.SAFE_CHUNK_WORDS:
+                        flush()
+                    current.append(clause)
+                    count += len(cwords)
+                flush()
                 continue
             if current and count + len(words) > cls.SAFE_CHUNK_WORDS:
                 flush()
@@ -394,9 +409,18 @@ class VoxCPMEngine:
         return result.astype(np.float32, copy=False)
 
     @staticmethod
-    def _trim_edge_silence(wav, sr, threshold_db: float = -42.0, pad_sec: float = 0.06):
+    def _trim_edge_silence(
+        wav,
+        sr,
+        threshold_db: float = -42.0,
+        pad_sec: float = 0.06,
+        trim_leading: bool = True,
+        trim_trailing: bool = True,
+    ):
         """Trim excess leading/trailing silence while preserving a natural edge pad and fade."""
         arr = np.asarray(wav, dtype=np.float32).squeeze()
+        if not trim_leading and not trim_trailing:
+            return arr
         min_keep = int(sr * 0.35)
         if arr.size <= min_keep:
             return arr
@@ -414,16 +438,20 @@ class VoxCPMEngine:
         if active.size == 0:
             return arr
         pad = int(sr * max(0.01, float(pad_sec)))
-        start = max(0, int(active[0]) * win - pad)
-        end = min(arr.size, int(active[-1] + 1) * win + pad)
+        start = max(0, int(active[0]) * win - pad) if trim_leading else 0
+        end = min(arr.size, int(active[-1] + 1) * win + pad) if trim_trailing else arr.size
+        if start == 0 and end == arr.size:
+            return arr
         if end - start <= min_keep:
             return arr
         trimmed = arr[start:end].copy()
         fade = min(int(sr * 0.008), trimmed.size // 6)
         if fade > 1:
             ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
-            trimmed[:fade] *= ramp
-            trimmed[-fade:] *= ramp[::-1]
+            if trim_leading and start > 0:
+                trimmed[:fade] *= ramp
+            if trim_trailing and end < arr.size:
+                trimmed[-fade:] *= ramp[::-1]
         return trimmed
 
     def generate(
@@ -440,6 +468,8 @@ class VoxCPMEngine:
         retry_badcase_max_times=3,
         retry_badcase_ratio_threshold=6.0,
         trim_silence=True,
+        normalize_id_text=True,
+        glossary=None,
         stop_event=None,
         progress_cb=None,
     ):
@@ -458,7 +488,12 @@ class VoxCPMEngine:
             if kind == "pause":
                 plan.append(("pause", float(val)))
             else:
-                for chunk in self._split_long_text(str(val)):
+                speech_text = str(val)
+                if normalize_id_text:
+                    speech_text = normalize_indonesian_tts(speech_text, glossary=glossary)
+                elif glossary:
+                    speech_text = apply_glossary(speech_text, glossary)
+                for chunk in self._split_long_text(speech_text):
                     if chunk.strip():
                         plan.append(("speech", chunk))
                         total_speech_chunks += 1
@@ -507,8 +542,15 @@ class VoxCPMEngine:
         wav = self._concat_audio(generated, sr)
         if not self._audio_is_valid(wav):
             raise ValueError("VoxCPM menghasilkan audio yang tidak valid (NaN/Inf/kosong).")
-        if trim_silence:
-            wav = self._trim_edge_silence(wav, sr)
+        has_leading_pause = bool(plan and plan[0][0] == "pause")
+        has_trailing_pause = bool(plan and plan[-1][0] == "pause")
+        if trim_silence and not (has_leading_pause and has_trailing_pause):
+            wav = self._trim_edge_silence(
+                wav,
+                sr,
+                trim_leading=not has_leading_pause,
+                trim_trailing=not has_trailing_pause,
+            )
 
         if output_wav:
             sf.write(output_wav, wav, sr)

@@ -1,10 +1,16 @@
 import csv
 from datetime import datetime
+import os
 from pathlib import Path
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import wave
+
+import numpy as np
+import soundfile as sf
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 if str(APP_ROOT) not in sys.path:
@@ -12,7 +18,14 @@ if str(APP_ROOT) not in sys.path:
 
 from core.pause_parser import parse_pause_markers
 from core.timestamp_engine import TimestampSegment, clean_narration
-from core.video_cutter import probe_video_duration
+from core.video_cutter import (
+    _run_ffmpeg,
+    build_video_encode_args,
+    find_ffmpeg,
+    probe_video_duration,
+    probe_video_info,
+    resolve_video_encoder,
+)
 
 _WAV_DUR_CACHE: dict[tuple[str, int, int], float] = {}
 _WAV_LOCK = threading.Lock()
@@ -282,6 +295,7 @@ def write_capcut_srt(
     srt_blocks: list[str] = []
     cue_idx = 1
     cursor = 0.0
+    last_cue_end = 0.0
 
     for r in rows:
         vid_dur = max(0.0, float(r.get("video_duration") or 0.0))
@@ -316,13 +330,14 @@ def write_capcut_srt(
             cursor += slot_dur
             continue
 
+        effective_dur = min(vo_dur, slot_dur) if slot_dur > 0 else vo_dur
         scale_pause = 1.0
-        if total_pause >= vo_dur * 0.75 and total_pause > 0:
-            scale_pause = (vo_dur * 0.4) / total_pause
-        speech_budget = max(0.4, vo_dur - total_pause * scale_pause)
+        if total_pause >= effective_dur * 0.75 and total_pause > 0:
+            scale_pause = (effective_dur * 0.4) / total_pause
+        speech_budget = max(0.35, effective_dur - total_pause * scale_pause)
 
-        part_pos = cursor
-        max_end = cursor + max(slot_dur, vo_dur)
+        part_pos = max(cursor, last_cue_end)
+        max_end = cursor + slot_dur
         for kind, val in items:
             if kind == "pause":
                 part_pos = min(max_end, part_pos + float(val) * scale_pause)
@@ -330,14 +345,15 @@ def write_capcut_srt(
             cue_txt = str(val)
             frac = max(1, len(cue_txt)) / total_chars
             dur = max(0.30, speech_budget * frac)
-            c_start = part_pos
+            c_start = max(part_pos, last_cue_end)
             c_end = min(max_end, c_start + dur)
             if c_end - c_start >= 0.15:
                 srt_blocks.append(
                     f"{cue_idx}\n{_format_srt_ts(c_start)} --> {_format_srt_ts(c_end)}\n{cue_txt}\n"
                 )
                 cue_idx += 1
-            part_pos = c_end
+                last_cue_end = c_end
+            part_pos = max(part_pos, c_end)
 
         cursor += slot_dur
 
@@ -431,3 +447,388 @@ def write_capcut_summary(
     summary_path = proj / "CAPCUT_SUMMARY.md"
     summary_path.write_text("\n".join(lines), encoding="utf-8")
     return summary_path
+
+
+def _read_mono_float32(path: Path, target_sr: int) -> np.ndarray | None:
+    """Read an audio file as mono float32 resampled to target_sr."""
+    if not path.is_file():
+        return None
+    try:
+        data, sr = sf.read(str(path), dtype="float32", always_2d=False)
+    except Exception:
+        return None
+    arr = np.asarray(data, dtype=np.float32)
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=1, dtype=np.float32)
+    if int(sr) != int(target_sr) and arr.size > 0:
+        import librosa
+
+        arr = librosa.resample(arr, orig_sr=int(sr), target_sr=int(target_sr)).astype(np.float32, copy=False)
+    return arr
+
+
+def _write_wav_atomic(path: Path, samples: np.ndarray, sample_rate: int) -> None:
+    """Atomically write mono float32 audio as 16-bit PCM WAV."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.stem}_", suffix=".tmp.wav", dir=str(path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        clipped = np.clip(samples, -1.0, 1.0)
+        sf.write(str(tmp_path), clipped, int(sample_rate), subtype="PCM_16", format="WAV")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def export_master_vo_track(
+    project_dir: str | Path,
+    segments: list[TimestampSegment],
+    video_dir: str | Path,
+    audio_dir: str | Path,
+    take_sec: float = 3.0,
+    skip_sec: float = 10.0,
+    speed: float = 1.0,
+    sample_rate: int = 48000,
+    probe_video: bool = True,
+) -> tuple[Path, dict]:
+    """Assemble CAPCUT_MASTER_VO.wav aligned to exact chronological video clip slots."""
+    proj = Path(project_dir)
+    proj.mkdir(parents=True, exist_ok=True)
+    sr = int(sample_rate)
+    rows = build_capcut_rows(
+        segments=segments,
+        video_dir=video_dir,
+        audio_dir=audio_dir,
+        take_sec=take_sec,
+        skip_sec=skip_sec,
+        speed=speed,
+        probe_video=probe_video,
+    )
+
+    slots: list[tuple[dict, float, float]] = []
+    cursor = 0.0
+    for r in rows:
+        vid_dur = max(0.0, float(r.get("video_duration") or 0.0))
+        vo_dur = max(0.0, float(r.get("vo_duration") or 0.0))
+        slot_dur = vid_dur if vid_dur > 0 else vo_dur
+        slots.append((r, cursor, slot_dur))
+        cursor += slot_dur
+
+    total_samples = max(0, int(round(cursor * sr)))
+    timeline = np.zeros(total_samples, dtype=np.float32)
+
+    placed_parts: list[str] = []
+    missing_parts: list[str] = []
+    overflow_parts: list[str] = []
+
+    for idx, (r, start_sec, slot_dur) in enumerate(slots):
+        if r["kind"] == "visual_gap":
+            continue
+
+        stem = r["file_stem"]
+        audio_files = [Path(p) for p in (r.get("audio_files") or [])]
+        chunks: list[np.ndarray] = []
+        for af in audio_files:
+            arr = _read_mono_float32(af, sr)
+            if arr is not None and arr.size > 0:
+                chunks.append(arr)
+
+        if not chunks:
+            missing_parts.append(stem)
+            continue
+
+        vo_audio = np.concatenate(chunks) if len(chunks) > 1 else chunks[0].copy()
+        start_sample = max(0, int(round(start_sec * sr)))
+        slot_samples = max(0, int(round(slot_dur * sr)))
+        has_next = idx < len(slots) - 1
+
+        if has_next and vo_audio.size > slot_samples:
+            overflow_parts.append(stem)
+            if slot_samples <= 0:
+                placed_parts.append(stem)
+                continue
+            vo_audio = vo_audio[:slot_samples].copy()
+            fade_len = min(int(round(0.020 * sr)), vo_audio.size)
+            if fade_len > 0:
+                fade = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_len, dtype=np.float32)))
+                vo_audio[-fade_len:] *= fade
+
+        end_sample = start_sample + vo_audio.size
+        if end_sample > timeline.size:
+            timeline = np.pad(timeline, (0, end_sample - timeline.size), mode="constant")
+        timeline[start_sample:end_sample] += vo_audio
+        placed_parts.append(stem)
+
+    wav_path = proj / "CAPCUT_MASTER_VO.wav"
+    _write_wav_atomic(wav_path, timeline, sr)
+
+    stats = {
+        "total_duration": round(timeline.size / float(sr), 3) if sr > 0 else 0.0,
+        "placed_parts": placed_parts,
+        "missing_parts": missing_parts,
+        "overflow_parts": overflow_parts,
+    }
+    return wav_path, stats
+
+
+def _escape_concat_path(path: Path) -> str:
+    """Format a path safely for FFmpeg concat demuxer list files."""
+    return str(path.resolve()).replace("\\", "/").replace("'", "'\\''")
+
+
+def render_rough_cut_preview(
+    project_dir: str | Path,
+    segments: list[TimestampSegment],
+    video_dir: str | Path,
+    audio_dir: str | Path,
+    take_sec: float = 3.0,
+    skip_sec: float = 10.0,
+    speed: float = 1.0,
+    encoder: str = "auto",
+    stop_event: threading.Event | None = None,
+    progress_cb=None,
+) -> Path:
+    """Render CAPCUT_ROUGH_CUT.mp4 combining chronological clips, Master VO, and visual-gap audio."""
+
+    def _check_stop():
+        if stop_event is not None and stop_event.is_set():
+            raise InterruptedError("Proses dihentikan.")
+
+    def _report(pct: int):
+        if progress_cb is not None:
+            progress_cb(max(0, min(100, int(pct))))
+
+    _check_stop()
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg tidak ditemukan. Pastikan FFmpeg tersedia di sistem.")
+
+    proj = Path(project_dir)
+    proj.mkdir(parents=True, exist_ok=True)
+    sample_rate = 48000
+
+    master_wav, _ = export_master_vo_track(
+        project_dir=proj,
+        segments=segments,
+        video_dir=video_dir,
+        audio_dir=audio_dir,
+        take_sec=take_sec,
+        skip_sec=skip_sec,
+        speed=speed,
+        sample_rate=sample_rate,
+        probe_video=True,
+    )
+    _report(5)
+    _check_stop()
+
+    rows = build_capcut_rows(
+        segments=segments,
+        video_dir=video_dir,
+        audio_dir=audio_dir,
+        take_sec=take_sec,
+        skip_sec=skip_sec,
+        speed=speed,
+        probe_video=True,
+    )
+
+    clip_entries: list[dict] = []
+    cursor = 0.0
+    for r in rows:
+        vid_dur = max(0.0, float(r.get("video_duration") or 0.0))
+        vo_dur = max(0.0, float(r.get("vo_duration") or 0.0))
+        slot_dur = vid_dur if vid_dur > 0 else vo_dur
+        vp = Path(r["video_path"])
+        if r.get("video_exists") and vp.is_file():
+            info = probe_video_info(vp) or {}
+            clip_entries.append({
+                "row": r,
+                "path": vp,
+                "info": info,
+                "start_sec": cursor,
+                "slot_dur": slot_dur,
+            })
+        cursor += slot_dur
+
+    if not clip_entries:
+        raise RuntimeError("Tidak ada klip video yang tersedia untuk di-render.")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="_rough_cut_tmp_", dir=str(proj)))
+    out_mp4 = proj / "CAPCUT_ROUGH_CUT.mp4"
+    try:
+        tmp_video_mp4 = tmp_dir / "concat_video.mp4"
+        tmp_mixed_wav = tmp_dir / "mixed_audio.wav"
+        tmp_final_mp4 = tmp_dir / "rough_cut.tmp.mp4"
+
+        first_info = clip_entries[0]["info"]
+        f_codec = str(first_info.get("codec") or "")
+        f_w = int(first_info.get("width") or 0)
+        f_h = int(first_info.get("height") or 0)
+        f_fps = float(first_info.get("fps") or 0.0)
+        uniform = bool(
+            f_codec and f_w > 0 and f_h > 0 and f_fps > 0
+            and all(
+                str(e["info"].get("codec") or "") == f_codec
+                and int(e["info"].get("width") or 0) == f_w
+                and int(e["info"].get("height") or 0) == f_h
+                and abs(float(e["info"].get("fps") or 0.0) - f_fps) <= 0.05
+                for e in clip_entries
+            )
+        )
+
+        total_clip_dur = sum(
+            max(0.1, float(e["info"].get("duration") or e["slot_dur"] or 0.1))
+            for e in clip_entries
+        )
+
+        concat_done = False
+        if uniform:
+            concat_list = tmp_dir / "concat_copy.txt"
+            concat_list.write_text(
+                "\n".join(f"file '{_escape_concat_path(e['path'])}'" for e in clip_entries),
+                encoding="utf-8",
+            )
+            try:
+                _run_ffmpeg(
+                    [
+                        ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                        "-an", "-c:v", "copy", str(tmp_video_mp4),
+                    ],
+                    stop_event=stop_event,
+                    expected_duration_sec=total_clip_dur,
+                    progress_cb=lambda p: _report(5 + int(p * 0.65)),
+                )
+                concat_done = True
+            except RuntimeError:
+                concat_done = False
+
+        if not concat_done:
+            target_w = next((int(e["info"].get("width") or 0) for e in clip_entries if int(e["info"].get("width") or 0) > 0), 1920)
+            target_h = next((int(e["info"].get("height") or 0) for e in clip_entries if int(e["info"].get("height") or 0) > 0), 1080)
+            target_w = target_w if target_w % 2 == 0 else target_w + 1
+            target_h = target_h if target_h % 2 == 0 else target_h + 1
+            target_fps = next((float(e["info"].get("fps") or 0.0) for e in clip_entries if float(e["info"].get("fps") or 0.0) > 0), 30.0)
+
+            active_enc = resolve_video_encoder(encoder)
+            vf = (
+                f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,"
+                f"fps={target_fps:.3f},setsar=1,format=yuv420p"
+            )
+            norm_paths: list[Path] = []
+            for idx, entry in enumerate(clip_entries):
+                _check_stop()
+                norm_clip = tmp_dir / f"norm_{idx:04d}.mp4"
+                enc_args = build_video_encode_args(encoder=active_enc, crf=21, preset="fast")
+                cmd = [
+                    ffmpeg, "-y", "-i", str(entry["path"]),
+                    "-an", "-vf", vf, *enc_args, str(norm_clip),
+                ]
+                try:
+                    _run_ffmpeg(cmd, stop_event=stop_event)
+                except RuntimeError:
+                    if active_enc == "libx264":
+                        raise
+                    active_enc = "libx264"
+                    fallback_args = build_video_encode_args(encoder="libx264", crf=21, preset="fast")
+                    _run_ffmpeg(
+                        [ffmpeg, "-y", "-i", str(entry["path"]), "-an", "-vf", vf, *fallback_args, str(norm_clip)],
+                        stop_event=stop_event,
+                    )
+                norm_paths.append(norm_clip)
+                _report(10 + int(((idx + 1) / len(clip_entries)) * 60))
+
+            concat_norm = tmp_dir / "concat_norm.txt"
+            concat_norm.write_text(
+                "\n".join(f"file '{_escape_concat_path(p)}'" for p in norm_paths),
+                encoding="utf-8",
+            )
+            _run_ffmpeg(
+                [
+                    ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_norm),
+                    "-an", "-c:v", "copy", str(tmp_video_mp4),
+                ],
+                stop_event=stop_event,
+            )
+
+        _report(72)
+        _check_stop()
+
+        mix_buf = _read_mono_float32(master_wav, sample_rate)
+        if mix_buf is None:
+            mix_buf = np.zeros(0, dtype=np.float32)
+
+        for idx, entry in enumerate(clip_entries):
+            _check_stop()
+            r = entry["row"]
+            if r["kind"] != "visual_gap" or not entry["info"].get("has_audio"):
+                continue
+            gap_wav = tmp_dir / f"gap_{idx:04d}.wav"
+            try:
+                _run_ffmpeg(
+                    [
+                        ffmpeg, "-y", "-i", str(entry["path"]),
+                        "-vn", "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le", str(gap_wav),
+                    ],
+                    stop_event=stop_event,
+                )
+            except RuntimeError:
+                continue
+            gap_audio = _read_mono_float32(gap_wav, sample_rate)
+            if gap_audio is None or gap_audio.size == 0:
+                continue
+
+            slot_samples = max(0, int(round(entry["slot_dur"] * sample_rate)))
+            if slot_samples <= 0:
+                continue
+            if gap_audio.size > slot_samples:
+                gap_audio = gap_audio[:slot_samples].copy()
+
+            fade_len = min(int(round(0.015 * sample_rate)), gap_audio.size // 2)
+            if fade_len > 0:
+                gap_audio[:fade_len] *= np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+                gap_audio[-fade_len:] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+
+            start_sample = max(0, int(round(entry["start_sec"] * sample_rate)))
+            end_sample = start_sample + gap_audio.size
+            if end_sample > mix_buf.size:
+                mix_buf = np.pad(mix_buf, (0, end_sample - mix_buf.size), mode="constant")
+            mix_buf[start_sample:end_sample] += gap_audio
+
+        peak = float(np.max(np.abs(mix_buf))) if mix_buf.size > 0 else 0.0
+        if peak > 0.98:
+            mix_buf *= 0.98 / peak
+
+        _write_wav_atomic(tmp_mixed_wav, mix_buf, sample_rate)
+        _report(84)
+        _check_stop()
+
+        _run_ffmpeg(
+            [
+                ffmpeg, "-y",
+                "-i", str(tmp_video_mp4),
+                "-i", str(tmp_mixed_wav),
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                "-movflags", "+faststart",
+                "-shortest",
+                str(tmp_final_mp4),
+            ],
+            stop_event=stop_event,
+            expected_duration_sec=total_clip_dur,
+            progress_cb=lambda p: _report(85 + int(p * 0.14)),
+        )
+        os.replace(tmp_final_mp4, out_mp4)
+        _report(100)
+        return out_mp4
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

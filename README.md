@@ -195,6 +195,21 @@ Jika ingin menjalankan ekstraksi timestamp atau pemotongan video tanpa membuka G
 
 ## 7. Update Logs
 
+### v4.6 (2026-12-11)
+- **Perbaikan Bug & Celah Tersembunyi**:
+  - **Voice Over Regenerate & Edit Aman**: Mengedit teks part pada Tab Voice Over kini mereset status part ke `MENUNGGU` secara otomatis tanpa memunculkan popup `Save File` di setiap edit, serta konfirmasi ulang sebelum menimpa `.wav` yang sudah `SELESAI`.
+  - **Subtitle `.SRT` Anti-Tumpang Tindih & Jeda `[PAUSE:x]` Akurat**: `write_capcut_srt()` kini membatasi cue terhadap durasi slot video (`last_cue_end` & `max_end`) agar tidak pernah tumpang tindih saat `VO > Video`, dan `VoxCPMEngine` tidak lagi memangkas `[PAUSE:x]` di awal/akhir kalimat.
+  - **Sinkronisasi Ganti Film, Persistensi `Workers`, Overwrite, & Auto-Save Aman**: Pergantian film di dropdown langsung memperbarui Tab Video & Tab CapCut; nilai `workers` tersimpan kini terlindungi dari overwrite deteksi GPU latar belakang; tersedia checkbox **Timpa klip lama (Overwrite)**; label header diperbarui ke `V4.6`; dan `save_project(silent=True)` tidak lagi memunculkan `QFileDialog` bila file project belum pernah disimpan.
+- **Prioritas Tinggi (Pipeline Master CapCut, Rough-Cut & Kualitas VO)**:
+  - **Master VO 1-Track (`CAPCUT_MASTER_VO.wav`) & Rough-Cut Preview (`CAPCUT_ROUGH_CUT.mp4`)**: Tab Output CapCut kini menyediakan **Export Master VO (.WAV)** yang menyusun seluruh audio VO ke 1 track akurat anti-drift (menjaga slot `_VISUAL` tetap hening + fade-out 20ms bila VO melebihi slot) serta **Render Rough-Cut (.MP4)** dengan worker background + tombol **Stop Render** untuk preview gabungan video, Master VO, dan dialog asli klip `UTUH`.
+  - **Referensi Audio/Video Universal + Auto-Clean FFmpeg**: Tab Voice Over kini mendukung `.wav`, `.mp3`, `.m4a`, `.flac`, `.ogg`, `.aac`, `.opus`, `.wma`, maupun ekstrak dari `.mp4`/`.mkv`/`.mov` (termasuk lewat drag-and-drop) dengan opsi **Auto-Clean Ref** (`highpass`, `silenceremove`, `loudnorm`) dan cache `_ref_cache/`.
+  - **Normalisasi Teks Bahasa Indonesia + Kamus Pelafalan**: Modul `text_normalizer.py` otomatis mengubah angka, tahun, mata uang (`Rp`, `$`), persen, desimal, dan singkatan umum menjadi pelafalan Indonesia alami sambil menjaga `[PAUSE:x]`, dilengkapi editor **Kamus Pelafalan**, pemecahan kalimat cerdas berbasis tanda baca klausa, serta kontrol **CFG**, **Seed**, dan estimasi **Elapsed/ETA** VO.
+- **Prioritas Menengah (Anti-Copyright, Preview Adegan, Draft TTS & Pengujian)**:
+  - **Filter Visual `JIMAT 310` & Presisi Klip Pendek**: Menambahkan kontrol **Mirror (Flip H)**, **Zoom (100–115%)**, **Auto-Crop Bar Hitam**, **9:16 Shorts/Reels**, dan **Presisi UTUH <5s** (otomatis re-encode frame-accurate untuk klip `UTUH` di bawah 5 detik).
+  - **Preview Adegan di Tab 01**: Menampilkan thumbnail `Start` dan `End` secara asinkron saat segmen dipilih beserta catatan peringatan untuk segmen `UTUH` `<5s`.
+  - **Draft Kilat TTS (`edge-tts` + Windows SAPI Fallback)**: Opsi **Draft Kilat — Pria (Ardi)** dan **Draft Kilat — Wanita (Gadis)** untuk pratinjau ritme/durasi VO super cepat tanpa memerlukan file referensi suara maupun GPU.
+  - **Automated Regression Suite (`tests/`)**: Menambahkan unit test dan smoke test UI (`unittest`) untuk menjaga stabilitas seluruh engine dan antarmuka.
+
 ### v4.5 (2026-12-10)
 - **Prioritas Tinggi (Otomatisasi & Kecepatan Produksi)**:
   - **Auto-Fit 3/10 >= Durasi VO (`video_cutter.py` & `video_tab.py`)**: Menyesuaikan otomatis jeda `skip` khusus pada Part `3/10` yang durasi klipnya lebih pendek dari durasi VO agar langsung pas di CapCut tanpa perlu stretch manual (tersedia juga di CLI via `--auto-fit-vo`).

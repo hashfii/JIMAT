@@ -34,6 +34,8 @@ from core.timestamp_engine import (
 
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _PROBE_CACHE: dict[tuple[str, int, int], dict] = {}
+_CROP_CACHE: dict[tuple[str, int, int], str | None] = {}
+_THUMB_CACHE: dict[tuple[str, float, int], tuple[int, int, Path]] = {}
 _GPU_CACHE: list[dict] | None = None
 _PROFILE_CACHE: dict[str, dict] = {}
 _CACHE_LOCK = threading.Lock()
@@ -268,6 +270,154 @@ def probe_video_duration(video_path: str | Path) -> float | None:
     info = probe_video_info(video_path)
     if info and info.get("duration") is not None:
         return float(info["duration"])
+    return None
+
+
+_CROPDETECT_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
+
+
+def detect_crop_box(video_path: str | Path) -> str | None:
+    """Detect non-black content crop box (w:h:x:y) via cached fast FFmpeg cropdetect probe."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+    p = Path(video_path)
+    if not p.is_file():
+        return None
+    try:
+        st = p.stat()
+        cache_key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+    with _CACHE_LOCK:
+        if cache_key in _CROP_CACHE:
+            return _CROP_CACHE[cache_key]
+
+    info = probe_video_info(p)
+    duration = info.get("duration") if info else None
+    full_w = int(info.get("width") or 0) if info else 0
+    full_h = int(info.get("height") or 0) if info else 0
+
+    if duration is not None and duration < 1.5:
+        seek = 0.0
+        probe_dur = max(0.2, min(0.5, float(duration)))
+    elif duration is not None and duration < 2.2:
+        seek = 0.5
+        probe_dur = 0.5
+    else:
+        seek = 1.0
+        probe_dur = 1.0
+
+    crop_box: str | None = None
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg, "-nostdin", "-hide_banner",
+                "-ss", f"{seek:.3f}",
+                "-i", str(p),
+                "-t", f"{probe_dur:.3f}",
+                "-vf", "cropdetect=24:16:0",
+                "-f", "null", "-",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_SUBPROCESS_FLAGS,
+            timeout=15,
+        )
+        matches = _CROPDETECT_RE.findall(proc.stderr or "")
+        if matches:
+            w, h, x, y = (int(v) for v in matches[-1])
+            if w >= 16 and h >= 16:
+                if full_w > 0 and full_h > 0:
+                    # Ignore <=14px rounding artifacts from cropdetect's round=16 (e.g. 1080->1072, 360->352)
+                    if (full_w - w) >= 16 or (full_h - h) >= 16:
+                        crop_box = f"{w}:{h}:{x}:{y}"
+                elif x > 0 or y > 0:
+                    crop_box = f"{w}:{h}:{x}:{y}"
+    except Exception:
+        crop_box = None
+
+    with _CACHE_LOCK:
+        _CROP_CACHE[cache_key] = crop_box
+    return crop_box
+
+
+def extract_frame_thumbnail(
+    video_path: str | Path,
+    timestamp_sec: float,
+    out_jpg: str | Path,
+    width: int = 320,
+) -> Path | None:
+    """Extract a single frame thumbnail at timestamp_sec (cached by resolved path, 0.1s ts, width)."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+    p = Path(video_path)
+    if not p.is_file():
+        return None
+    try:
+        st = p.stat()
+        resolved = str(p.resolve())
+    except OSError:
+        return None
+
+    ts_raw = max(0.0, float(timestamp_sec))
+    w = max(32, int(width))
+    key = (resolved, round(ts_raw, 1), w)
+    out_p = Path(out_jpg)
+
+    with _CACHE_LOCK:
+        cached = _THUMB_CACHE.get(key)
+        if cached is not None:
+            c_mtime, c_size, c_path = cached
+            if c_mtime == st.st_mtime_ns and c_size == st.st_size and c_path.is_file() and c_path.stat().st_size > 0:
+                if c_path.resolve() == out_p.resolve():
+                    return out_p
+                try:
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(c_path, out_p)
+                    return out_p
+                except OSError:
+                    return c_path
+
+    ts = ts_raw
+    info = probe_video_info(p)
+    if info and info.get("duration") is not None:
+        dur = float(info["duration"])
+        if dur > 0:
+            ts = min(ts, max(0.0, dur - 0.15))
+
+    try:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", f"{ts:.3f}",
+            "-i", str(p),
+            "-frames:v", "1",
+            "-vf", f"scale={w}:-2",
+            "-q:v", "4",
+            str(out_p),
+        ]
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_SUBPROCESS_FLAGS,
+            timeout=15,
+        )
+        if proc.returncode == 0 and out_p.is_file() and out_p.stat().st_size > 0:
+            with _CACHE_LOCK:
+                _THUMB_CACHE[key] = (st.st_mtime_ns, st.st_size, out_p)
+            return out_p
+    except Exception:
+        pass
     return None
 
 
@@ -514,6 +664,51 @@ def build_hwaccel_decode_args(encoder: str = "auto", enabled: bool = True) -> li
     return []
 
 
+def build_visual_filter_args(
+    video_filters: dict | None,
+    video_path: str | Path | None = None,
+) -> tuple[list[str], str]:
+    """Build FFmpeg -vf or -filter_complex args from visual filter options.
+
+    Returns (ffmpeg_args, mode) where mode is "", "vf", or "filter_complex".
+    """
+    if not video_filters:
+        return [], ""
+
+    pre_filters: list[str] = []
+    if video_filters.get("auto_crop_bars") and video_path is not None:
+        crop_box = detect_crop_box(video_path)
+        if crop_box:
+            pre_filters.append(f"crop={crop_box}")
+
+    if video_filters.get("mirror"):
+        pre_filters.append("hflip")
+
+    zoom_pct = int(video_filters.get("zoom_pct") or 100)
+    if zoom_pct > 100:
+        zoom_pct = max(101, min(120, zoom_pct))
+        z = zoom_pct / 100.0
+        z_str = f"{z:.4f}".rstrip("0").rstrip(".")
+        pre_filters.append(
+            f"scale=trunc(iw*{z_str}/2)*2:trunc(ih*{z_str}/2)*2,"
+            f"crop=trunc(iw/{z_str}/2)*2:trunc(ih/{z_str}/2)*2"
+        )
+
+    if video_filters.get("vertical_916"):
+        pre_chain = (",".join(pre_filters) + ",") if pre_filters else ""
+        graph = (
+            f"[0:v]{pre_chain}split=2[bg][fg];"
+            "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[b];"
+            "[fg]scale=1080:-2[f];"
+            "[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
+        )
+        return ["-filter_complex", graph, "-map", "[vout]"], "filter_complex"
+
+    if pre_filters:
+        return ["-vf", ",".join(pre_filters)], "vf"
+    return [], ""
+
+
 def compute_autofit_take_skip(
     segment: TimestampSegment,
     take_sec: float = 3.0,
@@ -602,6 +797,8 @@ def build_cut_plan(
     auto_fit_vo: bool = False,
     audio_dir: str | Path | None = None,
     vo_speed: float = 1.0,
+    video_filters: dict | None = None,
+    auto_reencode_short_full: bool = True,
 ) -> list[dict]:
     """Build structured cut plan for all enabled segments."""
     out_dir = Path(output_dir)
@@ -645,6 +842,8 @@ def build_cut_plan(
                 "encoder": encoder,
                 "mute_310_audio": mute_310_audio,
                 "fast_copy_full": fast_copy_full,
+                "video_filters": dict(video_filters or {}),
+                "auto_reencode_short_full": bool(auto_reencode_short_full),
                 "source_video": str(video_path),
             }
         )
@@ -797,6 +996,7 @@ def _run_with_hw_fallback(
     out_file: Path,
     threads_per_worker: int = 0,
     extra_mux_flags: list[str] | None = None,
+    video_filters: dict | None = None,
     stop_event: threading.Event | None = None,
     expected_duration_sec: float | None = None,
     progress_cb=None,
@@ -807,6 +1007,10 @@ def _run_with_hw_fallback(
     enc_args = build_video_encode_args(
         active_encoder, crf=crf, preset=preset, threads_per_worker=threads_per_worker
     )
+    filter_args, filter_mode = build_visual_filter_args(video_filters, video_path=src)
+    eff_audio_flags = list(audio_flags)
+    if filter_mode == "filter_complex" and "-an" not in eff_audio_flags:
+        eff_audio_flags = ["-map", "0:a?", *eff_audio_flags]
 
     def _build_cmd(dec_flags: list[str], v_args: list[str]) -> list[str]:
         return [
@@ -815,8 +1019,9 @@ def _run_with_hw_fallback(
             "-ss", f"{seek_sec:.3f}",
             "-i", str(src),
             "-t", f"{dur_sec:.3f}",
+            *filter_args,
             *v_args,
-            *audio_flags,
+            *eff_audio_flags,
             *mux_flags,
             "-avoid_negative_ts", "make_zero",
             str(out_file),
@@ -873,6 +1078,8 @@ def cut_segment(
     audio_dir: str | Path | None = None,
     vo_speed: float = 1.0,
     hwaccel_decode: bool = True,
+    video_filters: dict | None = None,
+    auto_reencode_short_full: bool = True,
     pause_event: threading.Event | None = None,
     stop_event: threading.Event | None = None,
     progress_cb=None,
@@ -895,6 +1102,8 @@ def cut_segment(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_mp4 = out_dir / f"{segment.file_stem}.mp4"
     active_encoder = resolve_video_encoder(encoder)
+    src_info = probe_video_info(src)
+    has_audio = True if src_info is None else bool(src_info.get("has_audio", True))
 
     if not _wait_if_paused(pause_event, stop_event):
         raise InterruptedError("Proses dihentikan.")
@@ -904,7 +1113,13 @@ def cut_segment(
 
     if segment.cut_mode == "full":
         dur = e_sec - s_sec
-        if fast_copy_full:
+        filter_args, _ = build_visual_filter_args(video_filters, video_path=src)
+        needs_reencode = (
+            not fast_copy_full
+            or bool(filter_args)
+            or (auto_reencode_short_full and dur < 5.0)
+        )
+        if not needs_reencode:
             cmd = [
                 ffmpeg, "-y",
                 "-ss", f"{s_sec:.3f}",
@@ -917,6 +1132,7 @@ def cut_segment(
             ]
             _run_ffmpeg(cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
         else:
+            full_audio_flags = ["-c:a", "aac"] if has_audio else ["-an"]
             _run_with_hw_fallback(
                 ffmpeg=ffmpeg,
                 src=src,
@@ -926,9 +1142,10 @@ def cut_segment(
                 hw_decode=hwaccel_decode,
                 crf=crf,
                 preset=preset,
-                audio_flags=["-c:a", "aac"],
+                audio_flags=full_audio_flags,
                 out_file=out_mp4,
                 extra_mux_flags=["-movflags", "+faststart"],
+                video_filters=video_filters,
                 stop_event=stop_event,
                 expected_duration_sec=dur,
                 progress_cb=progress_cb,
@@ -951,6 +1168,10 @@ def cut_segment(
     if not chunks:
         raise ValueError(f"{segment.label}: rentang terlalu pendek untuk pola 3/10.")
 
+    # Pre-warm crop cache once before spawning parallel chunk workers
+    if video_filters and video_filters.get("auto_crop_bars"):
+        detect_crop_box(src)
+
     tmp_dir = out_dir / f"_tmp_{segment.file_stem}"
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -960,7 +1181,7 @@ def cut_segment(
     max_workers = max(1, min(max_workers, len(chunks)))
     cpus = os.cpu_count() or 4
     threads_per_worker = max(2, cpus // max_workers) if (max_workers > 1 and active_encoder == "libx264") else 0
-    audio_flags = ["-an"] if mute_310_audio else ["-c:a", "aac"]
+    audio_flags = ["-an"] if (mute_310_audio or not has_audio) else ["-c:a", "aac"]
 
     def _encode_chunk(idx: int, c_start: float, c_dur: float) -> tuple[int, Path | None]:
         if not _wait_if_paused(pause_event, stop_event):
@@ -978,6 +1199,7 @@ def cut_segment(
             audio_flags=audio_flags,
             out_file=chunk_file,
             threads_per_worker=threads_per_worker,
+            video_filters=video_filters,
             stop_event=stop_event,
         )
         if chunk_file.is_file() and chunk_file.stat().st_size > 0:
@@ -1077,6 +1299,8 @@ def cut_all_segments(
     vo_speed: float = 1.0,
     hwaccel_decode: bool = True,
     overwrite: bool = False,
+    video_filters: dict | None = None,
+    auto_reencode_short_full: bool = True,
     pause_event: threading.Event | None = None,
     stop_event: threading.Event | None = None,
     segment_cb=None,
@@ -1122,6 +1346,8 @@ def cut_all_segments(
                 audio_dir=audio_dir,
                 vo_speed=vo_speed,
                 hwaccel_decode=hwaccel_decode,
+                video_filters=video_filters,
+                auto_reencode_short_full=auto_reencode_short_full,
                 pause_event=pause_event,
                 stop_event=stop_event,
             )
@@ -1160,8 +1386,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-hwaccel-decode", action="store_true", help="Nonaktifkan hardware GPU decode")
     parser.add_argument("--no-visual-gaps", action="store_true", help="Abaikan celah visual/dialog jika ekstraksi ulang")
     parser.add_argument("--overwrite", action="store_true", help="Timpa klip video yang sudah ada")
+    parser.add_argument("--mirror", action="store_true", help="Mirror horizontal (hflip) semua klip")
+    parser.add_argument("--zoom", type=int, default=100, help="Zoom tipis anti-copyright (100=nonaktif, 101-120)")
+    parser.add_argument("--auto-crop", action="store_true", help="Otomatis crop bar hitam (cropdetect)")
+    parser.add_argument("--vertical-916", action="store_true", help="Konversi ke format vertikal 9:16 Shorts/Reels")
+    parser.add_argument("--no-reencode-short-full", action="store_true", help="Nonaktifkan re-encode otomatis klip UTUH <5s")
     parser.add_argument("--dry-run", action="store_true", help="Tampilkan rencana pemotongan tanpa mengeksekusi ffmpeg")
     args = parser.parse_args(argv)
+    video_filters = {
+        "mirror": bool(args.mirror),
+        "zoom_pct": int(args.zoom),
+        "auto_crop_bars": bool(args.auto_crop),
+        "vertical_916": bool(args.vertical_916),
+    }
+    auto_reencode_short_full = not bool(args.no_reencode_short_full)
 
     input_dir = Path(args.input_dir) if args.input_dir else get_shared_assets_dir()
     videos = [Path(args.video)] if args.video else list_video_files(input_dir)
@@ -1224,6 +1462,8 @@ def main(argv: list[str] | None = None) -> int:
         encoder=eff_encoder,
         auto_fit_vo=args.auto_fit_vo,
         audio_dir=audio_out_dir,
+        video_filters=video_filters,
+        auto_reencode_short_full=auto_reencode_short_full,
     )
 
     n_310 = sum(1 for item in plan if item["cut_mode"] == "310")
@@ -1283,6 +1523,8 @@ def main(argv: list[str] | None = None) -> int:
         audio_dir=audio_out_dir,
         hwaccel_decode=not args.no_hwaccel_decode,
         overwrite=args.overwrite,
+        video_filters=video_filters,
+        auto_reencode_short_full=auto_reencode_short_full,
         segment_cb=_on_seg,
     )
 

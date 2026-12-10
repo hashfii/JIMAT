@@ -1,8 +1,11 @@
+import hashlib
 import json
+import os
 from pathlib import Path
+import tempfile
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -26,6 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.document_reader import FILE_DIALOG_FILTER, read_document
+from core.video_cutter import extract_frame_thumbnail
 from core.timestamp_engine import (
     TimestampSegment,
     ValidationResult,
@@ -128,6 +132,49 @@ class BulkTimestampEditDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class ThumbnailWorker(QObject):
+    """Extract start/end preview frame thumbnails off the GUI thread."""
+
+    completed = Signal(int, str, str, str)
+    finished = Signal()
+
+    def __init__(
+        self,
+        request_id: int,
+        video_path: str,
+        start_sec: float,
+        end_sec: float,
+        cache_dir: Path,
+    ):
+        super().__init__()
+        self.request_id = int(request_id)
+        self.video_path = str(video_path or "")
+        self.start_sec = float(start_sec)
+        self.end_sec = float(end_sec)
+        self.cache_dir = Path(cache_dir)
+
+    def run(self):
+        try:
+            if not self.video_path or not os.path.isfile(self.video_path):
+                self.completed.emit(self.request_id, "", "", "Pilih video input untuk preview frame.")
+                return
+            vid_hash = hashlib.sha1(self.video_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
+            start_jpg = self.cache_dir / f"{vid_hash}_s_{round(self.start_sec, 1):.1f}_320.jpg"
+            end_jpg = self.cache_dir / f"{vid_hash}_e_{round(self.end_sec, 1):.1f}_320.jpg"
+            s_out = extract_frame_thumbnail(self.video_path, self.start_sec, start_jpg, width=320)
+            e_out = extract_frame_thumbnail(self.video_path, self.end_sec, end_jpg, width=320)
+            self.completed.emit(
+                self.request_id,
+                str(s_out) if s_out else "",
+                str(e_out) if e_out else "",
+                "",
+            )
+        except Exception as exc:
+            self.completed.emit(self.request_id, "", "", str(exc))
+        finally:
+            self.finished.emit()
+
+
 class TimestampTab(QWidget):
     """Tab 1: JIMAT TIMESTAMP - Universal Extraction, Validation, and Repair."""
 
@@ -143,12 +190,18 @@ class TimestampTab(QWidget):
         self.outro_text: str = ""
         self.detected_format: str = "-"
         self.video_duration_sec: float | None = None
+        self.video_path: str = ""
         self.take_sec: float = 3.0
         self.skip_sec: float = 10.0
         self.default_assets_dir: str = ""
         self.validation = ValidationResult(False, [], [], "Belum diekstrak.")
         self._updating_table = False
         self._undo_stack: list[list[dict]] = []
+        self._thumb_thread: QThread | None = None
+        self._thumb_worker: ThumbnailWorker | None = None
+        self._retired_thumb_threads: list[tuple[QThread, ThumbnailWorker]] = []
+        self._thumb_request_id: int = 0
+        self._thumb_cache_dir = Path(tempfile.gettempdir()) / "jimat_thumb_cache"
         self.setAcceptDrops(True)
         self._build_ui()
 
@@ -286,8 +339,11 @@ class TimestampTab(QWidget):
         hdr.setSectionResizeMode(9, QHeaderView.ResizeToContents)
         self.table.setColumnWidth(6, 112)
         self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
         tpl.addWidget(self.table, 1)
         splitter.addWidget(table_panel)
+
+        lower_splitter = QSplitter(Qt.Horizontal)
 
         script_panel = QFrame()
         script_panel.setObjectName("Panel")
@@ -310,8 +366,72 @@ class TimestampTab(QWidget):
         )
         self.raw_script_edit.textChanged.connect(self._on_raw_script_edited)
         spl.addWidget(self.raw_script_edit, 1)
-        splitter.addWidget(script_panel)
+        lower_splitter.addWidget(script_panel)
 
+        preview_panel = QFrame()
+        preview_panel.setObjectName("Panel")
+        pvl = QVBoxLayout(preview_panel)
+        pvl.setContentsMargins(12, 10, 12, 10)
+        pvl.setSpacing(6)
+
+        pv_head = QHBoxLayout()
+        pv_title = QLabel("PREVIEW ADEGAN")
+        pv_title.setStyleSheet("font-weight:700;")
+        pv_head.addWidget(pv_title)
+        pv_head.addStretch()
+        self.preview_info_label = QLabel("Pilih baris segmen untuk preview")
+        self.preview_info_label.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:11px;")
+        pv_head.addWidget(self.preview_info_label)
+        self.preview_btn = AnimatedButton("Preview Adegan", icon_name="film", variant="secondary", compact=True)
+        self.preview_btn.clicked.connect(self.preview_selected_segment)
+        pv_head.addWidget(self.preview_btn)
+        pvl.addLayout(pv_head)
+
+        self.preview_warning_label = QLabel("")
+        self.preview_warning_label.setStyleSheet(f"color:{PALETTE['warning']}; font-size:11px; font-weight:600;")
+        self.preview_warning_label.hide()
+        pvl.addWidget(self.preview_warning_label)
+
+        thumbs_row = QHBoxLayout()
+        thumbs_row.setSpacing(10)
+        thumb_style = (
+            f"background:#11141A; border:1px solid {PALETTE['border']}; "
+            f"border-radius:6px; color:{PALETTE['text_muted']};"
+        )
+
+        start_box = QVBoxLayout()
+        start_box.setSpacing(4)
+        self.thumb_start_title = QLabel("Start (--:--:--)")
+        self.thumb_start_title.setFont(monospace_font(9))
+        self.thumb_start_title.setStyleSheet(f"color:{PALETTE['text_muted']};")
+        start_box.addWidget(self.thumb_start_title)
+        self.thumb_start_label = QLabel("Belum ada preview")
+        self.thumb_start_label.setFixedSize(240, 135)
+        self.thumb_start_label.setAlignment(Qt.AlignCenter)
+        self.thumb_start_label.setStyleSheet(thumb_style)
+        start_box.addWidget(self.thumb_start_label)
+        thumbs_row.addLayout(start_box)
+
+        end_box = QVBoxLayout()
+        end_box.setSpacing(4)
+        self.thumb_end_title = QLabel("End (--:--:--)")
+        self.thumb_end_title.setFont(monospace_font(9))
+        self.thumb_end_title.setStyleSheet(f"color:{PALETTE['text_muted']};")
+        end_box.addWidget(self.thumb_end_title)
+        self.thumb_end_label = QLabel("Belum ada preview")
+        self.thumb_end_label.setFixedSize(240, 135)
+        self.thumb_end_label.setAlignment(Qt.AlignCenter)
+        self.thumb_end_label.setStyleSheet(thumb_style)
+        end_box.addWidget(self.thumb_end_label)
+        thumbs_row.addLayout(end_box)
+        thumbs_row.addStretch()
+        pvl.addLayout(thumbs_row)
+        pvl.addStretch()
+        lower_splitter.addWidget(preview_panel)
+        lower_splitter.setStretchFactor(0, 3)
+        lower_splitter.setStretchFactor(1, 2)
+
+        splitter.addWidget(lower_splitter)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 1)
         root.addWidget(splitter, 1)
@@ -352,6 +472,143 @@ class TimestampTab(QWidget):
         self.take_sec = float(take_sec)
         self.skip_sec = float(skip_sec)
         self.revalidate()
+
+    def set_video_path(self, path: str):
+        self.video_path = str(path or "")
+        self._thumb_request_id += 1
+        row = self.table.currentRow()
+        if 0 <= row < len(self.segments):
+            self._start_preview_for_segment(self.segments[row])
+        else:
+            self.thumb_start_label.setPixmap(QPixmap())
+            self.thumb_start_label.setText("Belum ada preview")
+            self.thumb_end_label.setPixmap(QPixmap())
+            self.thumb_end_label.setText("Belum ada preview")
+            self.preview_warning_label.hide()
+
+    def shutdown_background_tasks(self):
+        self._thumb_request_id += 1
+        if self._thumb_thread is not None:
+            if self._thumb_thread.isRunning():
+                self._thumb_thread.quit()
+                self._thumb_thread.wait(1500)
+            self._thumb_thread = None
+            self._thumb_worker = None
+        for thread, _worker in list(self._retired_thumb_threads):
+            if thread.isRunning():
+                thread.quit()
+                thread.wait(1500)
+        self._retired_thumb_threads.clear()
+
+    def _update_preview_warning(self, seg: TimestampSegment | None):
+        if seg is not None and seg.cut_mode == "full" and 0.0 < seg.duration_seconds < 5.0:
+            self.preview_warning_label.setText("Durasi <5s: otomatis re-encode presisi frame di JIMAT 310")
+            self.preview_warning_label.show()
+        else:
+            self.preview_warning_label.hide()
+
+    def _on_table_selection_changed(self):
+        if self._updating_table:
+            return
+        self.preview_selected_segment()
+
+    def preview_selected_segment(self):
+        row = self.table.currentRow()
+        if not (0 <= row < len(self.segments)):
+            self._update_preview_warning(None)
+            self.preview_info_label.setText("Pilih baris segmen untuk preview")
+            return
+        self._start_preview_for_segment(self.segments[row])
+
+    def _start_preview_for_segment(self, seg: TimestampSegment):
+        self._update_preview_warning(seg)
+        self.thumb_start_title.setText(f"Start ({seg.start})")
+        self.thumb_end_title.setText(f"End ({seg.end})")
+
+        s_sec = seg.start_seconds
+        e_sec = seg.end_seconds
+        if s_sec is None or e_sec is None or e_sec <= s_sec:
+            self.preview_info_label.setText(f"{seg.file_stem}: timestamp tidak valid")
+            return
+        if not self.video_path or not os.path.isfile(self.video_path):
+            self.preview_info_label.setText("Pilih video input untuk preview frame")
+            self.thumb_start_label.setPixmap(QPixmap())
+            self.thumb_start_label.setText("Video belum dipilih")
+            self.thumb_end_label.setPixmap(QPixmap())
+            self.thumb_end_label.setText("Video belum dipilih")
+            return
+
+        self._thumb_request_id += 1
+        req_id = self._thumb_request_id
+        self.preview_info_label.setText(f"Memuat preview {seg.file_stem}...")
+
+        if self._thumb_thread is not None:
+            old_thread = self._thumb_thread
+            old_worker = self._thumb_worker
+            if old_thread.isRunning():
+                entry = (old_thread, old_worker)
+                self._retired_thumb_threads.append(entry)
+                old_thread.finished.connect(lambda e=entry: self._on_retired_thread_finished(e))
+                old_thread.quit()
+            else:
+                old_thread.deleteLater()
+                if old_worker is not None:
+                    old_worker.deleteLater()
+            self._thumb_thread = None
+            self._thumb_worker = None
+
+        thread = QThread()
+        worker = ThumbnailWorker(
+            request_id=req_id,
+            video_path=self.video_path,
+            start_sec=s_sec,
+            end_sec=e_sec,
+            cache_dir=self._thumb_cache_dir,
+        )
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.completed.connect(self._on_thumbnail_ready)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(lambda t=thread, w=worker: self._cleanup_thumb_thread(t, w))
+        self._thumb_thread = thread
+        self._thumb_worker = worker
+        thread.start()
+
+    def _on_retired_thread_finished(self, entry: tuple[QThread, ThumbnailWorker | None]):
+        if entry in self._retired_thumb_threads:
+            self._retired_thumb_threads.remove(entry)
+        thread, worker = entry
+        thread.deleteLater()
+        if worker is not None:
+            worker.deleteLater()
+
+    def _cleanup_thumb_thread(self, thread: QThread, worker: ThumbnailWorker):
+        if self._thumb_thread is thread:
+            self._thumb_thread = None
+            self._thumb_worker = None
+            thread.deleteLater()
+            worker.deleteLater()
+
+    def _on_thumbnail_ready(self, request_id: int, start_jpg: str, end_jpg: str, note: str):
+        if request_id != self._thumb_request_id:
+            return
+        self._set_thumb_pixmap(self.thumb_start_label, start_jpg, "Gagal memuat Start")
+        self._set_thumb_pixmap(self.thumb_end_label, end_jpg, "Gagal memuat End")
+        if note:
+            self.preview_info_label.setText(note)
+        else:
+            row = self.table.currentRow()
+            stem = self.segments[row].file_stem if 0 <= row < len(self.segments) else ""
+            self.preview_info_label.setText(f"Preview {stem}" if stem else "Preview siap")
+
+    def _set_thumb_pixmap(self, label: QLabel, jpg_path: str, fallback_text: str):
+        if jpg_path and os.path.isfile(jpg_path):
+            pix = QPixmap(jpg_path)
+            if not pix.isNull():
+                label.setPixmap(pix.scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                return
+        label.setPixmap(QPixmap())
+        label.setText(fallback_text)
 
     def set_script_text(self, text: str, auto_extract: bool = True, source_format: str = ""):
         self.raw_script_edit.blockSignals(True)
@@ -519,6 +776,8 @@ class TimestampTab(QWidget):
         self._populate_table()
         self._apply_filter()
         self._update_banner()
+        row = self.table.currentRow()
+        self._update_preview_warning(self.segments[row] if 0 <= row < len(self.segments) else None)
         self.segments_changed.emit(self.segments, self.validation)
 
     def _apply_filter(self):

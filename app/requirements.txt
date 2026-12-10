@@ -24,3 +24,6 @@ librosa>=1.0.1
 pypdf>=7.3.1
 openpyxl>=3.1.5
 PyYAML>=6.0.4
+
+# Draft TTS (opsional online, fallback Windows SAPI)
+edge-tts>=7.4.2

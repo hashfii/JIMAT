@@ -1,6 +1,7 @@
 import os
+import threading
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QFrame,
@@ -16,12 +17,68 @@ from PySide6.QtWidgets import (
 
 from core.capcut_packager import (
     build_capcut_rows,
+    export_master_vo_track,
+    render_rough_cut_preview,
     write_capcut_csv,
     write_capcut_srt,
     write_capcut_summary,
 )
 from core.timestamp_engine import TimestampSegment
-from ui.motion import PALETTE, AnimatedButton, monospace_font
+from ui.motion import PALETTE, AnimatedButton, AnimatedProgressBar, monospace_font
+
+
+class RoughCutWorker(QObject):
+    """Background worker to render CAPCUT_ROUGH_CUT.mp4 without blocking UI."""
+
+    progress = Signal(int)
+    succeeded = Signal(str)
+    failed = Signal(str)
+    finished = Signal()
+
+    def __init__(
+        self,
+        project_dir: str,
+        segments: list[TimestampSegment],
+        video_dir: str,
+        audio_dir: str,
+        take_sec: float = 3.0,
+        skip_sec: float = 10.0,
+        speed: float = 1.0,
+        encoder: str = "auto",
+        stop_event: threading.Event | None = None,
+    ):
+        super().__init__()
+        self.project_dir = project_dir
+        self.segments = list(segments)
+        self.video_dir = video_dir
+        self.audio_dir = audio_dir
+        self.take_sec = float(take_sec)
+        self.skip_sec = float(skip_sec)
+        self.speed = float(speed)
+        self.encoder = str(encoder or "auto")
+        self.stop_event = stop_event or threading.Event()
+
+    def run(self):
+        try:
+            out_path = render_rough_cut_preview(
+                project_dir=self.project_dir,
+                segments=self.segments,
+                video_dir=self.video_dir,
+                audio_dir=self.audio_dir,
+                take_sec=self.take_sec,
+                skip_sec=self.skip_sec,
+                speed=self.speed,
+                encoder=self.encoder,
+                stop_event=self.stop_event,
+                progress_cb=lambda pct: self.progress.emit(int(pct)),
+            )
+            self.succeeded.emit(str(out_path))
+        except InterruptedError as exc:
+            self.failed.emit(str(exc) or "Render Rough-Cut dihentikan.")
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        finally:
+            self.finished.emit()
 
 
 class CapCutTab(QWidget):
@@ -38,6 +95,10 @@ class CapCutTab(QWidget):
         self.take_sec: float = 3.0
         self.skip_sec: float = 10.0
         self.speed: float = 1.0
+        self.encoder: str = "auto"
+        self._rough_thread: QThread | None = None
+        self._rough_worker: RoughCutWorker | None = None
+        self._stop_event = threading.Event()
         self._build_ui()
 
     def _build_ui(self):
@@ -93,6 +154,33 @@ class CapCutTab(QWidget):
         open_proj_btn.clicked.connect(lambda: self._open_dir(self.project_dir))
         btns.addWidget(open_proj_btn)
         hl.addLayout(btns)
+
+        master_row = QHBoxLayout()
+        master_row.setSpacing(8)
+        self.export_master_vo_btn = AnimatedButton("Export Master VO (.WAV)", icon_name="mic", variant="secondary")
+        self.export_master_vo_btn.setToolTip("Gabungkan seluruh part VO ke 1 file CAPCUT_MASTER_VO.wav sesuai slot video (anti-drift).")
+        self.export_master_vo_btn.clicked.connect(self.generate_master_vo_file)
+        master_row.addWidget(self.export_master_vo_btn)
+
+        self.render_rough_cut_btn = AnimatedButton("Render Rough-Cut (.MP4)", icon_name="play", variant="primary")
+        self.render_rough_cut_btn.setToolTip("Render preview CAPCUT_ROUGH_CUT.mp4 (klip video + Master VO + audio visual/dialog).")
+        self.render_rough_cut_btn.clicked.connect(self.start_rough_cut_render)
+        master_row.addWidget(self.render_rough_cut_btn)
+
+        self.stop_render_btn = AnimatedButton("Stop Render", icon_name="stop", variant="danger")
+        self.stop_render_btn.clicked.connect(self.stop_rough_cut_render)
+        self.stop_render_btn.setVisible(False)
+        master_row.addWidget(self.stop_render_btn)
+
+        self.render_progress = AnimatedProgressBar()
+        self.render_progress.setFixedWidth(220)
+        self.render_progress.setVisible(False)
+        master_row.addWidget(self.render_progress)
+
+        self.render_status_label = QLabel("")
+        self.render_status_label.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:11px;")
+        master_row.addWidget(self.render_status_label, 1)
+        hl.addLayout(master_row)
         root.addWidget(header)
 
         table_panel = QFrame()
@@ -126,9 +214,9 @@ class CapCutTab(QWidget):
         cl.addWidget(title)
         steps_lbl = QLabel(
             "1. Drag seluruh file dari 01_VIDEO_CLIPS/ ke track Video utama CapCut (urutan Part_001, Part_002, Part_002_VISUAL sudah kronologis).\n"
-            "2. Drag seluruh file dari 02_AUDIO_VO/ ke track Audio sesuai nomor Part masing-masing.\n"
-            "3. (Opsional) Klik Export Subtitle .SRT lalu drag CAPCUT_SUBTITLES.srt ke track Text CapCut untuk subtitle otomatis tanpa typo.\n"
-            "4. Editing Final: rapikan transisi, audio/BGM, visual klip *_VISUAL.mp4 (audio asli terjaga), lalu Review Final & Export Video."
+            "2. Klik Export Master VO (.WAV) lalu drag CAPCUT_MASTER_VO.wav (1 file utuh anti-drift) ke track Audio — atau drag 02_AUDIO_VO/ per part.\n"
+            "3. Klik Export Subtitle .SRT lalu drag CAPCUT_SUBTITLES.srt ke track Text CapCut untuk subtitle otomatis tanpa typo.\n"
+            "4. (Opsional) Klik Render Rough-Cut (.MP4) untuk preview gabungan Video + Master VO + audio *_VISUAL sebelum editing final di CapCut."
         )
         steps_lbl.setWordWrap(True)
         steps_lbl.setStyleSheet(f"color:{PALETTE['text_muted']};")
@@ -146,6 +234,7 @@ class CapCutTab(QWidget):
         take_sec: float = 3.0,
         skip_sec: float = 10.0,
         speed: float = 1.0,
+        encoder: str = "auto",
     ):
         self.segments = segments
         self.project_dir = project_dir
@@ -156,6 +245,7 @@ class CapCutTab(QWidget):
         self.take_sec = float(take_sec)
         self.skip_sec = float(skip_sec)
         self.speed = float(speed)
+        self.encoder = str(encoder or "auto")
         self.path_label.setText(f"Folder: {project_dir}")
         self.refresh_table()
 
@@ -309,6 +399,115 @@ class CapCutTab(QWidget):
             "Subtitle SRT Tersimpan",
             f"CAPCUT_SUBTITLES.srt siap di-drag ke CapCut:\n{srt_path}",
         )
+
+    def generate_master_vo_file(self):
+        if not self.project_dir:
+            return
+        wav_path, stats = export_master_vo_track(
+            project_dir=self.project_dir,
+            segments=self.segments,
+            video_dir=self.video_dir,
+            audio_dir=self.audio_dir,
+            take_sec=self.take_sec,
+            skip_sec=self.skip_sec,
+            speed=self.speed,
+            probe_video=True,
+        )
+        overflow = stats.get("overflow_parts") or []
+        overflow_note = f"\nPart terpotong (VO > durasi klip): {', '.join(overflow)}" if overflow else ""
+        QMessageBox.information(
+            self,
+            "Master VO Tersimpan",
+            (
+                f"CAPCUT_MASTER_VO.wav siap di-drag ke CapCut:\n{wav_path}\n\n"
+                f"Durasi total: {stats.get('total_duration', 0):.1f}s | "
+                f"Terpasang: {len(stats.get('placed_parts', []))} | "
+                f"Belum ada VO: {len(stats.get('missing_parts', []))}"
+                f"{overflow_note}"
+            ),
+        )
+
+    def _set_render_ui(self, rendering: bool, status_text: str = ""):
+        self.export_master_vo_btn.setEnabled(not rendering)
+        self.render_rough_cut_btn.setEnabled(not rendering)
+        self.stop_render_btn.setVisible(rendering)
+        self.stop_render_btn.setEnabled(rendering)
+        self.render_progress.setVisible(rendering)
+        if rendering:
+            self.render_progress.setValue(0)
+        self.render_status_label.setText(status_text)
+
+    def start_rough_cut_render(self):
+        if not self.project_dir:
+            return
+        if self._rough_thread is not None and self._rough_thread.isRunning():
+            return
+        if not [s for s in self.segments if s.enabled]:
+            QMessageBox.warning(self, "Timeline Kosong", "Belum ada segmen aktif untuk di-render.")
+            return
+
+        self._stop_event.clear()
+        self._rough_thread = QThread()
+        self._rough_worker = RoughCutWorker(
+            project_dir=self.project_dir,
+            segments=self.segments,
+            video_dir=self.video_dir,
+            audio_dir=self.audio_dir,
+            take_sec=self.take_sec,
+            skip_sec=self.skip_sec,
+            speed=self.speed,
+            encoder=self.encoder,
+            stop_event=self._stop_event,
+        )
+        self._rough_worker.moveToThread(self._rough_thread)
+        self._rough_thread.started.connect(self._rough_worker.run)
+        self._rough_worker.progress.connect(self._on_rough_progress)
+        self._rough_worker.succeeded.connect(self._on_rough_succeeded)
+        self._rough_worker.failed.connect(self._on_rough_failed)
+        self._rough_worker.finished.connect(self._rough_thread.quit)
+        self._rough_thread.finished.connect(self._cleanup_rough_worker)
+        self._set_render_ui(True, "Merender CAPCUT_ROUGH_CUT.mp4...")
+        self._rough_thread.start()
+
+    def stop_rough_cut_render(self):
+        if self._rough_thread is not None and self._rough_thread.isRunning():
+            self._stop_event.set()
+            self.stop_render_btn.setEnabled(False)
+            self.render_status_label.setText("Menghentikan render...")
+
+    def _on_rough_progress(self, pct: int):
+        self.render_progress.setValue(pct)
+        self.render_status_label.setText(f"Merender Rough-Cut ({pct}%)...")
+
+    def _on_rough_succeeded(self, out_path: str):
+        self._set_render_ui(False, f"Selesai: {os.path.basename(out_path)}")
+        QMessageBox.information(
+            self,
+            "Rough-Cut Selesai",
+            f"CAPCUT_ROUGH_CUT.mp4 berhasil di-render:\n{out_path}",
+        )
+
+    def _on_rough_failed(self, message: str):
+        self._set_render_ui(False, "")
+        if "dihentikan" in message.lower():
+            QMessageBox.information(self, "Render Dihentikan", message)
+        else:
+            QMessageBox.critical(self, "Render Rough-Cut Gagal", message)
+
+    def _cleanup_rough_worker(self):
+        if self._rough_thread is not None:
+            self._rough_thread.deleteLater()
+        if self._rough_worker is not None:
+            self._rough_worker.deleteLater()
+        self._rough_thread = None
+        self._rough_worker = None
+        self._stop_event.clear()
+
+    def shutdown_background_tasks(self):
+        self._stop_event.set()
+        if self._rough_thread is not None and self._rough_thread.isRunning():
+            self._rough_thread.quit()
+            self._rough_thread.wait(2500)
 
     def _open_dir(self, path: str):
         if not path:

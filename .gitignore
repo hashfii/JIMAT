@@ -10,6 +10,8 @@ app/.venv/
 !02_OUTPUT_CAPCUT/.gitkeep
 app/outputs/
 app/.jimat_settings.json
+app/.jimat_glossary.json
+_ref_cache/
 *_project.json
 jimat_studio_project.json
 jimat_bunsin_project.json
