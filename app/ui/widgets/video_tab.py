@@ -13,8 +13,6 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMessageBox,
-    QProgressBar,
-    QPushButton,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -25,12 +23,44 @@ from PySide6.QtWidgets import (
 from core.timestamp_engine import TimestampSegment, ValidationResult
 from core.video_cutter import (
     cut_segment,
-    detect_available_encoders,
+    detect_encoder_profile,
     find_ffmpeg,
     find_ffprobe,
     get_recommended_workers,
     resolve_video_encoder,
 )
+from ui.motion import (
+    PALETTE,
+    AnimatedButton,
+    AnimatedProgressBar,
+    monospace_font,
+)
+
+
+class EncoderProbeWorker(QObject):
+    """Run hardware GPU/iGPU/CPU FFmpeg benchmark asynchronously off the GUI thread."""
+
+    completed = Signal(dict)
+
+    def __init__(self, force_refresh: bool = False):
+        super().__init__()
+        self.force_refresh = force_refresh
+
+    def run(self):
+        try:
+            profile = detect_encoder_profile(force_refresh=self.force_refresh)
+        except Exception as exc:
+            profile = {
+                "selected": "libx264",
+                "selected_gpu": "CPU",
+                "selected_tier": "CPU",
+                "reason": f"Fallback CPU ({exc})",
+                "available": ["libx264"],
+                "benchmarks": {},
+                "gpus": [],
+                "recommended_workers": 2,
+            }
+        self.completed.emit(profile)
 
 
 class VideoCutWorker(QObject):
@@ -146,7 +176,7 @@ class VideoCutWorker(QObject):
 
 
 class VideoTab(QWidget):
-    """Tab 2: JIMAT 310 — High-speed parallel dual-mode video cutting."""
+    """Tab 2: JIMAT 310 - High-speed parallel dual-mode video cutting with auto GPU/iGPU/CPU detection."""
 
     back_to_timestamp_requested = Signal()
     videos_updated = Signal()
@@ -161,14 +191,19 @@ class VideoTab(QWidget):
         self.paused = False
         self.worker_thread: QThread | None = None
         self.worker: VideoCutWorker | None = None
+        self._probe_thread: QThread | None = None
+        self._probe_worker: EncoderProbeWorker | None = None
+        self.encoder_profile: dict | None = None
+        self._user_edited_workers = False
         self.pause_event = threading.Event()
         self.stop_event = threading.Event()
         self._row_by_stem: dict[str, int] = {}
         self._run_started_at: float | None = None
         self._run_done_count = 0
         self._run_target_count = 0
+        self._active_clip_pct = 0
         self._build_ui()
-        self.refresh_ffmpeg_status()
+        self.start_encoder_probe()
 
     def _build_ui(self):
         root = QVBoxLayout(self)
@@ -179,20 +214,24 @@ class VideoTab(QWidget):
         self.gate_banner = QFrame()
         self.gate_banner.setObjectName("GateBanner")
         gbl = QHBoxLayout(self.gate_banner)
-        self.gate_label = QLabel("⏳ Menunggu validasi timestamp...")
-        self.gate_label.setStyleSheet("font-weight:800;")
+        gbl.setContentsMargins(12, 8, 12, 8)
+        self.gate_label = QLabel("Menunggu validasi timestamp...")
+        self.gate_label.setStyleSheet("font-weight:700;")
         gbl.addWidget(self.gate_label, 1)
-        self.back_btn = QPushButton("↩ Kembali Perbaiki Timestamp")
+        self.back_btn = AnimatedButton("Kembali Perbaiki Timestamp", icon_name="arrow_left", variant="secondary")
         self.back_btn.clicked.connect(self.back_to_timestamp_requested.emit)
         gbl.addWidget(self.back_btn)
         root.addWidget(self.gate_banner)
 
-        # Settings panel
+        # Settings Panel
         settings = QFrame()
         settings.setObjectName("Panel")
         sl = QVBoxLayout(settings)
+        sl.setContentsMargins(12, 10, 12, 10)
+        sl.setSpacing(8)
 
         row1 = QHBoxLayout()
+        row1.setSpacing(8)
         row1.addWidget(QLabel("Take (s):"))
         self.take_spin = QSpinBox()
         self.take_spin.setRange(1, 60)
@@ -223,28 +262,34 @@ class VideoTab(QWidget):
         row1.addWidget(QLabel("Workers:"))
         self.workers_spin = QSpinBox()
         self.workers_spin.setRange(1, 8)
-        self.workers_spin.setValue(get_recommended_workers())
-        self.workers_spin.setToolTip("Jumlah chunk paralel per klip (rekomendasi otomatis sesuai CPU).")
+        self.workers_spin.blockSignals(True)
+        self.workers_spin.setValue(2)
+        self.workers_spin.blockSignals(False)
+        self.workers_spin.valueChanged.connect(self._on_workers_manual_change)
+        self.workers_spin.setToolTip("Jumlah chunk paralel per klip (otomatis disesuaikan dengan GPU/CPU).")
         row1.addWidget(self.workers_spin)
 
         row1.addWidget(QLabel("Encoder:"))
         self.encoder_combo = QComboBox()
         for lbl, val in [
-            ("Auto (GPU/CPU)", "auto"),
-            ("CPU (libx264)", "libx264"),
+            ("Auto (GPU/iGPU/CPU)", "auto"),
             ("NVIDIA NVENC", "h264_nvenc"),
-            ("Intel QSV", "h264_qsv"),
-            ("AMD AMF", "h264_amf"),
+            ("AMD AMF (GPU/iGPU)", "h264_amf"),
+            ("Intel QSV (Arc/iGPU)", "h264_qsv"),
+            ("CPU (libx264)", "libx264"),
         ]:
             self.encoder_combo.addItem(lbl, val)
+        self.encoder_combo.currentIndexChanged.connect(self._on_encoder_changed)
         row1.addWidget(self.encoder_combo)
 
         row1.addStretch()
-        self.ffmpeg_badge = QLabel("ffmpeg: mengecek...")
+        self.ffmpeg_badge = QLabel("Mendeteksi GPU & FFmpeg...")
+        self.ffmpeg_badge.setStyleSheet(f"color:{PALETTE['text_muted']}; font-weight:600;")
         row1.addWidget(self.ffmpeg_badge)
         sl.addLayout(row1)
 
         row2 = QHBoxLayout()
+        row2.setSpacing(14)
         self.fast_copy_full = QCheckBox("Mode cepat (-c copy) untuk klip UTUH visual/dialog")
         self.fast_copy_full.setChecked(True)
         row2.addWidget(self.fast_copy_full)
@@ -256,61 +301,68 @@ class VideoTab(QWidget):
         sl.addLayout(row2)
         root.addWidget(settings)
 
-        # Overview & action bar
+        # Overview & Action Bar
         overview = QFrame()
         overview.setObjectName("Panel")
         ol = QVBoxLayout(overview)
+        ol.setContentsMargins(12, 10, 12, 10)
+        ol.setSpacing(8)
+
         top = QHBoxLayout()
         self.overall_label = QLabel("0 / 0 KLIP SELESAI")
         self.overall_label.setObjectName("Overview")
         top.addWidget(self.overall_label)
         top.addStretch()
         self.eta_label = QLabel("")
-        self.eta_label.setStyleSheet("color:#8f9aa6;")
+        self.eta_label.setStyleSheet(f"color:{PALETTE['text_muted']};")
+        self.eta_label.setFont(monospace_font(9))
         top.addWidget(self.eta_label)
-        self.stats_label = QLabel("SELESAI 0   •   PROSES 0   •   MENUNGGU 0   •   GAGAL 0")
+        self.stats_label = QLabel("SELESAI 0  |  PROSES 0  |  MENUNGGU 0  |  GAGAL 0")
+        self.stats_label.setStyleSheet(f"color:{PALETTE['text_muted']};")
         top.addWidget(self.stats_label)
         ol.addLayout(top)
 
-        self.overall_bar = QProgressBar()
-        self.overall_bar.setValue(0)
+        self.overall_bar = AnimatedProgressBar()
         ol.addWidget(self.overall_bar)
 
         btns = QHBoxLayout()
-        self.cut_all_btn = QPushButton("▶ POTONG SEMUA KLIP")
+        btns.setSpacing(8)
+        self.cut_all_btn = AnimatedButton("Potong Semua Klip", icon_name="play", variant="primary")
         self.cut_all_btn.clicked.connect(self.cut_all)
         btns.addWidget(self.cut_all_btn)
 
-        self.pause_btn = QPushButton("⏸ PAUSE")
+        self.pause_btn = AnimatedButton("Pause", icon_name="pause", variant="secondary")
         self.pause_btn.setEnabled(False)
         self.pause_btn.clicked.connect(self.toggle_pause)
         btns.addWidget(self.pause_btn)
 
-        self.stop_btn = QPushButton("■ STOP")
+        self.stop_btn = AnimatedButton("Stop", icon_name="stop", variant="danger")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_cutting)
         btns.addWidget(self.stop_btn)
 
-        self.retry_btn = QPushButton("↻ RETRY FAILED")
+        self.retry_btn = AnimatedButton("Retry Gagal", icon_name="retry", variant="ghost")
         self.retry_btn.clicked.connect(self.retry_failed)
         btns.addWidget(self.retry_btn)
 
         btns.addStretch()
-        self.open_folder_btn = QPushButton("📁 BUKA FOLDER VIDEO")
+        self.open_folder_btn = AnimatedButton("Buka Folder Video", icon_name="folder", variant="secondary")
         self.open_folder_btn.clicked.connect(self.open_output_folder)
         btns.addWidget(self.open_folder_btn)
         ol.addLayout(btns)
         root.addWidget(overview)
 
-        # Queue table
+        # Queue Table
         queue_panel = QFrame()
         queue_panel.setObjectName("Panel")
         ql = QVBoxLayout(queue_panel)
+        ql.setContentsMargins(12, 10, 12, 10)
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels([
             "File Klip", "Mode", "Rentang Timestamp", "Est. Durasi", "Status", "Catatan / Output", "Aksi"
         ])
         self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -322,22 +374,128 @@ class VideoTab(QWidget):
         ql.addWidget(self.table, 1)
         root.addWidget(queue_panel, 1)
 
+    def start_encoder_probe(self, force_refresh: bool = False):
+        if not find_ffmpeg():
+            self.ffmpeg_badge.setText("ffmpeg belum terpasang")
+            self.ffmpeg_badge.setStyleSheet(f"color:{PALETTE['danger']}; font-weight:700;")
+            return
+        if self._probe_thread is not None and self._probe_thread.isRunning():
+            return
+        self.ffmpeg_badge.setText("Mendeteksi encoder GPU/iGPU/CPU...")
+        self.ffmpeg_badge.setStyleSheet(f"color:{PALETTE['text_muted']}; font-weight:600;")
+
+        self._probe_thread = QThread()
+        self._probe_worker = EncoderProbeWorker(force_refresh=force_refresh)
+        self._probe_worker.moveToThread(self._probe_thread)
+        self._probe_thread.started.connect(self._probe_worker.run)
+        self._probe_worker.completed.connect(self._on_encoder_probe_finished)
+        self._probe_worker.completed.connect(self._probe_thread.quit)
+        self._probe_thread.finished.connect(self._cleanup_probe_thread)
+        self._probe_thread.start()
+
+    def _on_encoder_probe_finished(self, profile: dict):
+        self.encoder_profile = profile
+        self._apply_encoder_profile(profile)
+        self._update_gate_banner()
+
+    def _cleanup_probe_thread(self):
+        if self._probe_thread is not None:
+            self._probe_thread.deleteLater()
+        if self._probe_worker is not None:
+            self._probe_worker.deleteLater()
+        self._probe_thread = None
+        self._probe_worker = None
+
+    def shutdown_background_tasks(self):
+        self.stop_event.set()
+        self.pause_event.clear()
+        if self._probe_thread is not None and self._probe_thread.isRunning():
+            self._probe_thread.quit()
+            self._probe_thread.wait(1500)
+        if self.worker_thread is not None and self.worker_thread.isRunning():
+            self.worker_thread.quit()
+            self.worker_thread.wait(2500)
+
+    def _apply_encoder_profile(self, profile: dict):
+        selected = str(profile.get("selected", "libx264"))
+        reason = str(profile.get("reason", selected))
+        avail = set(profile.get("available", ["libx264"]))
+        benchmarks = profile.get("benchmarks", {})
+
+        # Update combo labels cleanly without changing itemData keys
+        base_names = {
+            "auto": f"Auto -> {selected}",
+            "h264_nvenc": "NVIDIA NVENC",
+            "h264_amf": "AMD AMF",
+            "h264_qsv": "Intel QSV (Arc/iGPU)",
+            "libx264": "CPU (libx264)",
+        }
+        for i in range(self.encoder_combo.count()):
+            key = str(self.encoder_combo.itemData(i))
+            if key == "auto":
+                fps = benchmarks.get(selected)
+                fps_txt = f" (~{fps:.0f} fps)" if fps else ""
+                self.encoder_combo.setItemText(i, f"Auto -> {selected}{fps_txt}")
+            else:
+                lbl = base_names.get(key, key)
+                if key in benchmarks:
+                    self.encoder_combo.setItemText(i, f"{lbl} (~{benchmarks[key]:.0f} fps)")
+                elif key in avail:
+                    self.encoder_combo.setItemText(i, lbl)
+                else:
+                    self.encoder_combo.setItemText(i, f"{lbl} (tidak tersedia)")
+
+        self.encoder_combo.setToolTip(reason)
+        if not self._user_edited_workers and str(self.encoder_combo.currentData()) == "auto":
+            self.workers_spin.blockSignals(True)
+            self.workers_spin.setValue(int(profile.get("recommended_workers", 2)))
+            self.workers_spin.blockSignals(False)
+
+        fp = find_ffprobe()
+        if fp:
+            self.ffmpeg_badge.setText(f"{selected} | {profile.get('selected_tier', 'CPU')}")
+            self.ffmpeg_badge.setToolTip(f"ffmpeg & ffprobe aktif\n{reason}")
+            self.ffmpeg_badge.setStyleSheet(f"color:{PALETTE['success']}; font-weight:700;")
+        else:
+            self.ffmpeg_badge.setText(f"{selected} (tanpa ffprobe)")
+            self.ffmpeg_badge.setStyleSheet(f"color:{PALETTE['warning']}; font-weight:700;")
+
+    def _on_workers_manual_change(self, _val: int):
+        self._user_edited_workers = True
+        self._update_gate_banner()
+
+    def _on_encoder_changed(self, _idx: int):
+        pref = str(self.encoder_combo.currentData() or "auto")
+        if not self._user_edited_workers:
+            eff = self._active_encoder_label()
+            rec = 2 if eff in ("h264_nvenc", "h264_amf", "h264_qsv") else get_recommended_workers("libx264")
+            self.workers_spin.blockSignals(True)
+            self.workers_spin.setValue(rec)
+            self.workers_spin.blockSignals(False)
+        if pref != "auto" and self.encoder_profile:
+            avail = set(self.encoder_profile.get("available", ["libx264"]))
+            if pref not in avail:
+                self.ffmpeg_badge.setToolTip(f"{pref} tidak tersedia di sistem ini; runtime akan fallback ke libx264.")
+        self._update_gate_banner()
+
+    def _active_encoder_label(self) -> str:
+        pref = str(self.encoder_combo.currentData() or "auto")
+        if pref != "auto":
+            return pref
+        if self.encoder_profile is not None:
+            return str(self.encoder_profile.get("selected", "libx264"))
+        return "auto"
+
     def refresh_ffmpeg_status(self) -> bool:
         ff = find_ffmpeg()
-        fp = find_ffprobe()
-        if ff:
-            encs = detect_available_encoders()
-            enc_txt = ", ".join(encs)
-            if fp:
-                self.ffmpeg_badge.setText(f"✓ ffmpeg & ffprobe ({enc_txt})")
-                self.ffmpeg_badge.setStyleSheet("color:#6de39e; font-weight:700;")
-            else:
-                self.ffmpeg_badge.setText(f"⚠ ffmpeg ({enc_txt}), ffprobe tidak ada")
-                self.ffmpeg_badge.setStyleSheet("color:#ffd180; font-weight:700;")
-            return True
-        self.ffmpeg_badge.setText("✕ ffmpeg belum terpasang di PATH")
-        self.ffmpeg_badge.setStyleSheet("color:#ff7b89; font-weight:700;")
-        return False
+        if not ff:
+            self.ffmpeg_badge.setText("ffmpeg belum terpasang di PATH")
+            self.ffmpeg_badge.setStyleSheet(f"color:{PALETTE['danger']}; font-weight:700;")
+            return False
+        if self.encoder_profile is None:
+            self.encoder_profile = detect_encoder_profile()
+        self._apply_encoder_profile(self.encoder_profile)
+        return True
 
     def set_context(
         self,
@@ -374,41 +532,43 @@ class VideoTab(QWidget):
         enabled = [s for s in self.segments if s.enabled]
         if self.validation.is_valid and enabled:
             self.gate_banner.setStyleSheet(
-                "QFrame#GateBanner { background:#132a1d; border:1px solid #2b7a4b; border-radius:10px; padding:6px; }"
+                f"QFrame#GateBanner {{ background:{PALETTE['success_bg']}; border:1px solid {PALETTE['success_border']}; border-radius:9px; padding:4px; }}"
             )
+            enc_name = self._active_encoder_label()
             self.gate_label.setText(
-                f"✓ Gate Timestamp Lolos — {len(enabled)} klip siap dipotong ({resolve_video_encoder(str(self.encoder_combo.currentData()))}, {self.workers_spin.value()} workers)"
+                f"Gate Timestamp Lolos | {len(enabled)} klip siap dipotong ({enc_name}, {self.workers_spin.value()} workers)"
             )
             self.back_btn.hide()
             if not self._is_running():
                 self.cut_all_btn.setEnabled(True)
         else:
             self.gate_banner.setStyleSheet(
-                "QFrame#GateBanner { background:#2e1619; border:1px solid #a83c47; border-radius:10px; padding:6px; }"
+                f"QFrame#GateBanner {{ background:{PALETTE['danger_bg']}; border:1px solid {PALETTE['danger_border']}; border-radius:9px; padding:4px; }}"
             )
             self.gate_label.setText(
-                "🔒 Gate Terkunci: Timestamp belum valid atau kosong. Perbaiki di Tab 1 terlebih dahulu."
+                "Gate Terkunci: Timestamp belum valid atau kosong. Perbaiki di Tahap 01 terlebih dahulu."
             )
             self.back_btn.show()
             self.cut_all_btn.setEnabled(False)
 
     def _status_display(self, seg: TimestampSegment, pct: int | None = None) -> tuple[str, str]:
         if seg.status == "PROSES" and pct is not None:
-            return (f"⚙ {pct}%", "#70b5ff")
+            return (f"PROSES {pct}%", "#7AB6F0")
         status_map = {
-            "MENUNGGU": ("○ MENUNGGU", "#9aa6b2"),
-            "PROSES": ("⚙ PROSES", "#70b5ff"),
-            "SELESAI": ("✓ SELESAI", "#6de39e"),
-            "GAGAL": ("✕ GAGAL", "#ff7b89"),
-            "STOP": ("■ STOP", "#ffd180"),
+            "MENUNGGU": ("MENUNGGU", PALETTE["text_muted"]),
+            "PROSES": ("PROSES", "#7AB6F0"),
+            "SELESAI": ("SELESAI", PALETTE["success"]),
+            "GAGAL": ("GAGAL", PALETTE["danger"]),
+            "STOP": ("STOP", PALETTE["warning"]),
         }
-        return status_map.get(seg.status, (seg.status, "#e9eef3"))
+        return status_map.get(seg.status, (seg.status, PALETTE["text"]))
 
     def refresh_table(self):
         enabled = [s for s in self.segments if s.enabled]
         take = float(self.take_spin.value())
         skip = float(self.skip_spin.value())
         self._row_by_stem.clear()
+        mono = monospace_font(10)
 
         self.table.setRowCount(len(enabled))
         for row, seg in enumerate(enabled):
@@ -423,12 +583,14 @@ class VideoTab(QWidget):
             mode_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(row, 1, mode_item)
 
-            ts_item = QTableWidgetItem(f"{seg.start} → {seg.end}")
+            ts_item = QTableWidgetItem(f"{seg.start} -> {seg.end}")
+            ts_item.setFont(mono)
             ts_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(row, 2, ts_item)
 
             est = seg.estimated_clip_seconds(take_sec=take, skip_sec=skip)
             est_item = QTableWidgetItem(f"~{est:.1f}s")
+            est_item.setFont(mono)
             est_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(row, 3, est_item)
 
@@ -447,18 +609,18 @@ class VideoTab(QWidget):
             al = QHBoxLayout(act_widget)
             al.setContentsMargins(4, 2, 4, 2)
             al.setSpacing(4)
-            cut_btn = QPushButton("▶")
+            cut_btn = AnimatedButton("", icon_name="play", variant="secondary", compact=True)
             cut_btn.setToolTip("Potong klip ini")
             cut_btn.clicked.connect(lambda _=False, s=seg: self.cut_one(s))
             al.addWidget(cut_btn)
-            open_btn = QPushButton("🎬")
+            open_btn = AnimatedButton("", icon_name="film", variant="ghost", compact=True)
             open_btn.setToolTip("Putar file klip")
             open_btn.clicked.connect(lambda _=False, s=seg: self.open_clip(s))
             al.addWidget(open_btn)
             self.table.setCellWidget(row, 6, act_widget)
 
             if seg.kind == "visual_gap":
-                bg = QColor("#18222e")
+                bg = QColor("#221E1A")
                 for c in range(6):
                     it = self.table.item(row, c)
                     if it:
@@ -490,16 +652,20 @@ class VideoTab(QWidget):
         proc = sum(s.status == "PROSES" for s in enabled)
         wait = sum(s.status == "MENUNGGU" for s in enabled)
         fail = sum(s.status == "GAGAL" for s in enabled)
-        pct = int(done / total * 100) if total else 0
+        frac = (self._active_clip_pct / 100.0) if (proc > 0 and self._active_clip_pct > 0) else 0.0
+        pct = min(100, int(((done + frac) / total) * 100)) if total else 0
         self.overall_label.setText(f"{done} / {total} KLIP SELESAI")
         self.overall_bar.setValue(pct)
-        self.stats_label.setText(f"SELESAI {done}   •   PROSES {proc}   •   MENUNGGU {wait}   •   GAGAL {fail}")
+        self.stats_label.setText(f"SELESAI {done}  |  PROSES {proc}  |  MENUNGGU {wait}  |  GAGAL {fail}")
 
-        if self._run_started_at and self._is_running() and self._run_done_count > 0:
+        if self._run_started_at and self._is_running():
             elapsed = time.time() - self._run_started_at
-            avg = elapsed / self._run_done_count
-            rem = max(0, self._run_target_count - self._run_done_count) * avg
-            self.eta_label.setText(f"Elapsed: {elapsed:.0f}s • ETA: ~{rem:.0f}s  | ")
+            if self._run_done_count > 0:
+                avg = elapsed / self._run_done_count
+                rem = max(0, self._run_target_count - self._run_done_count) * avg
+                self.eta_label.setText(f"Elapsed: {elapsed:.0f}s | ETA: ~{rem:.0f}s  ")
+            else:
+                self.eta_label.setText(f"Elapsed: {elapsed:.0f}s  ")
         elif not self._is_running():
             self.eta_label.setText("")
 
@@ -508,7 +674,7 @@ class VideoTab(QWidget):
 
     def _validate_before_run(self) -> bool:
         if not self.validation.is_valid:
-            QMessageBox.warning(self, "Timestamp Belum Valid", "Perbaiki timestamp di Tab 1 terlebih dahulu.")
+            QMessageBox.warning(self, "Timestamp Belum Valid", "Perbaiki timestamp di Tahap 01 terlebih dahulu.")
             return False
         if not self.video_path or not os.path.isfile(self.video_path):
             QMessageBox.critical(self, "Video Tidak Ditemukan", "Pilih video MP4 yang valid dari folder 01_INPUT\\video.")
@@ -517,7 +683,7 @@ class VideoTab(QWidget):
             QMessageBox.critical(
                 self,
                 "ffmpeg Tidak Ditemukan",
-                "ffmpeg belum ditemukan di PATH.\nInstall ffmpeg terlebih dahulu agar bisa memotong video.",
+                "ffmpeg belum ditemukan. Jalankan Setup.bat untuk memasang FFmpeg otomatis.",
             )
             return False
         return True
@@ -556,6 +722,7 @@ class VideoTab(QWidget):
         self.stop_event.clear()
         self._run_started_at = time.time()
         self._run_done_count = 0
+        self._active_clip_pct = 0
         if not run_all:
             self._run_target_count = 1
 
@@ -592,14 +759,19 @@ class VideoTab(QWidget):
         self.cut_all_btn.setEnabled((not running) and self.validation.is_valid)
         self.pause_btn.setEnabled(running)
         self.stop_btn.setEnabled(running)
-        self.pause_btn.setText("⏸ PAUSE")
+        self.pause_btn.setText("Pause")
 
     def _on_clip_progress(self, seg: TimestampSegment, pct: int):
+        self._active_clip_pct = int(pct)
         self._update_single_row(seg, pct=pct)
 
     def _on_clip_updated(self, seg: TimestampSegment):
-        if seg.status in ("SELESAI", "GAGAL"):
-            self._run_done_count += 1
+        if seg.status == "PROSES":
+            self._active_clip_pct = 1
+        elif seg.status in ("SELESAI", "GAGAL", "STOP"):
+            self._active_clip_pct = 0
+            if seg.status in ("SELESAI", "GAGAL"):
+                self._run_done_count += 1
         self._update_single_row(seg)
         self.videos_updated.emit()
 
@@ -608,6 +780,7 @@ class VideoTab(QWidget):
 
     def _on_finished(self):
         self.paused = False
+        self._active_clip_pct = 0
         self._set_running_ui(False)
         self._update_overview()
         self.videos_updated.emit()
@@ -628,10 +801,10 @@ class VideoTab(QWidget):
         self.paused = not self.paused
         if self.paused:
             self.pause_event.set()
-            self.pause_btn.setText("▶ RESUME")
+            self.pause_btn.setText("Resume")
         else:
             self.pause_event.clear()
-            self.pause_btn.setText("⏸ PAUSE")
+            self.pause_btn.setText("Pause")
 
     def stop_cutting(self):
         if not self._is_running():
@@ -639,7 +812,7 @@ class VideoTab(QWidget):
         self.stop_event.set()
         self.pause_event.clear()
         self.paused = False
-        self.pause_btn.setText("⏸ PAUSE")
+        self.pause_btn.setText("Pause")
 
     def retry_failed(self):
         for s in self.segments:

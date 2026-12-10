@@ -16,8 +16,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMessageBox,
-    QProgressBar,
-    QPushButton,
     QScrollArea,
     QSpinBox,
     QTextEdit,
@@ -27,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from core.timestamp_engine import TimestampSegment, clean_narration
 from core.video_cutter import find_ffmpeg
+from ui.motion import PALETTE, AnimatedButton, AnimatedProgressBar, monospace_font
 
 try:
     from engine.voxcpm_engine import VoxCPMEngine
@@ -108,41 +107,68 @@ def parse_timestamp_sections(raw, max_words=250):
     parts = []
     if len(matches) < 2:
         return parts
-
-    logical_index = 1
+    num = 1
     for i in range(len(matches) - 1):
-        start_m, end_m = matches[i], matches[i + 1]
-        start_ts = _timestamp_label(start_m)
-        end_ts = _timestamp_label(end_m)
-        body = raw[start_m.end():end_m.start()]
-        body = clean_narration(body)
-        if not body:
+        m1, m2 = matches[i], matches[i + 1]
+        between = raw[m1.end():m2.start()].strip()
+        if not between or EDITOR_NOTE_RE.match(between):
             continue
-
-        pieces = split_by_word_limit(body, max_words)
+        between = re.sub(
+            r"\n+\s*(?:[-—–]\s*)?(?:keluarin|keluarkan|keluar|visual|dialog|catatan|note|editor|visual tambahan)\b.*$",
+            "",
+            between,
+            flags=re.I | re.S,
+        ).strip()
+        between = re.sub(r"\n{3,}", "\n\n", between).strip()
+        if not between:
+            continue
+        start_lbl = _timestamp_label(m1)
+        end_lbl = _timestamp_label(m2)
+        pieces = split_by_word_limit(between, max_words)
         for j, piece in enumerate(pieces):
             suffix = "" if j == 0 else chr(ord("A") + j - 1)
-            parts.append(Part(logical_index, piece, start_ts, end_ts, suffix))
-        logical_index += 1
+            parts.append(Part(num, piece, start_lbl, end_lbl, suffix))
+        num += 1
     return parts
 
 
 def parse_plain_script(raw, max_words=250):
-    """No-timestamp mode: use the whole script, excluding obvious editor notes."""
-    text = clean_narration(raw)
-    if not text:
-        return []
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
     parts = []
-    for i, piece in enumerate(split_by_word_limit(text, max_words), start=1):
-        parts.append(Part(i, piece, "", "", ""))
+    current, words, num = [], 0, 1
+    for p in paragraphs:
+        n = len(p.split())
+        if current and words + n > max_words:
+            parts.append(Part(num, "\n\n".join(current), "AUTO", "AUTO"))
+            num += 1
+            current, words = [], 0
+        if n > max_words:
+            for j, piece in enumerate(split_by_word_limit(p, max_words)):
+                suffix = "" if j == 0 else chr(ord("A") + j - 1)
+                parts.append(Part(num, piece, "AUTO", "AUTO", suffix))
+            num += 1
+        else:
+            current.append(p)
+            words += n
+    if current:
+        parts.append(Part(num, "\n\n".join(current), "AUTO", "AUTO"))
     return parts
 
 
-class GenerationWorker(QObject):
-    """Run VoxCPM inference off the Qt GUI thread while reusing the loaded VRAM model."""
+def _detect_default_steps() -> int:
+    """Use 20 steps on CUDA GPU, 10 fast balanced steps when running on CPU."""
+    try:
+        import torch
 
+        return 20 if torch.cuda.is_available() else 10
+    except Exception:
+        return 10
+
+
+class GenerationWorker(QObject):
     part_updated = Signal(object)
     part_progress = Signal(object, int)
+    engine_loading = Signal()
     engine_loaded = Signal(object)
     finished = Signal()
     fatal = Signal(str)
@@ -154,7 +180,7 @@ class GenerationWorker(QObject):
         reference_transcript,
         output_dir,
         ultimate_clone,
-        run_all,
+        run_all=False,
         single_part=None,
         pause_event=None,
         stop_event=None,
@@ -186,6 +212,7 @@ class GenerationWorker(QObject):
         if self.engine is None:
             self.engine = VoxCPMEngine()
         if self.engine.model is None:
+            self.engine_loading.emit()
             self.engine.load()
         self.engine_loaded.emit(self.engine)
 
@@ -215,12 +242,13 @@ class GenerationWorker(QObject):
             try:
                 proc = subprocess.run(
                     [
-                        ffmpeg, "-y",
+                        ffmpeg, "-nostdin", "-y",
                         "-i", wav_path,
                         "-filter:a", self._build_atempo_filter(self.speed),
                         tmp_wav,
                     ],
-                    capture_output=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                     creationflags=_SUBPROCESS_FLAGS,
                     timeout=60,
                 )
@@ -255,7 +283,7 @@ class GenerationWorker(QObject):
             return True
 
         part.status = "PROSES"
-        part.progress = 0
+        part.progress = 1
         part.error = ""
         self.part_updated.emit(part)
 
@@ -280,6 +308,7 @@ class GenerationWorker(QObject):
             self._apply_speed(out_path)
             try:
                 import torch
+
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             except Exception:
@@ -332,13 +361,13 @@ class PartCard(QFrame):
 
     def build(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
 
         top = QHBoxLayout()
         title = QLabel(self.part.label)
         title.setObjectName("PartTitle")
-        ts = QLabel(f"[{self.part.start} → {self.part.end}]")
+        ts = QLabel(f"[{self.part.start} -> {self.part.end}]")
         ts.setObjectName("Timestamp")
         self.status = QLabel()
         self.status.setObjectName("Status")
@@ -348,32 +377,30 @@ class PartCard(QFrame):
         top.addWidget(self.status)
         layout.addLayout(top)
 
-        self.preview = QLabel(self.part.text[:300] + ("…" if len(self.part.text) > 300 else ""))
+        self.preview = QLabel(self.part.text[:300] + ("..." if len(self.part.text) > 300 else ""))
         self.preview.setWordWrap(True)
         self.preview.setObjectName("Preview")
         layout.addWidget(self.preview)
 
-        self.bar = QProgressBar()
-        self.bar.setRange(0, 100)
+        self.bar = AnimatedProgressBar()
         self.bar.setValue(self.part.progress)
-        self.bar.setTextVisible(True)
         layout.addWidget(self.bar)
 
         bottom = QHBoxLayout()
+        bottom.setSpacing(6)
         self.file_label = QLabel(self.part.output or f"{self.part.file_stem}.wav")
         self.file_label.setObjectName("FileLabel")
-        bottom.addWidget(self.file_label)
-        bottom.addStretch()
+        bottom.addWidget(self.file_label, 1)
 
-        edit = QPushButton("✏ Edit")
+        edit = AnimatedButton("Edit", icon_name="edit", variant="ghost", compact=True)
         edit.clicked.connect(lambda: self.edit_requested.emit(self.part))
         bottom.addWidget(edit)
 
-        gen = QPushButton("▶ Generate")
+        gen = AnimatedButton("Generate", icon_name="play", variant="secondary", compact=True)
         gen.clicked.connect(lambda: self.generate_requested.emit(self.part))
         bottom.addWidget(gen)
 
-        open_btn = QPushButton("🎧 Open WAV")
+        open_btn = AnimatedButton("Buka WAV", icon_name="mic", variant="ghost", compact=True)
         open_btn.clicked.connect(lambda: self.open_requested.emit(self.part))
         bottom.addWidget(open_btn)
         layout.addLayout(bottom)
@@ -382,19 +409,22 @@ class PartCard(QFrame):
 
     def refresh(self):
         self.bar.setValue(self.part.progress)
-        self.preview.setText(self.part.text[:300] + ("…" if len(self.part.text) > 300 else ""))
+        self.preview.setText(self.part.text[:300] + ("..." if len(self.part.text) > 300 else ""))
         status_map = {
-            "MENUNGGU": "○ MENUNGGU",
-            "PROSES": "⚙ PROSES",
-            "SELESAI": "✓ SELESAI",
-            "GAGAL": "✕ GAGAL",
-            "STOP": "■ STOP",
+            "MENUNGGU": ("MENUNGGU", PALETTE["text_muted"]),
+            "PROSES": (f"PROSES {self.part.progress}%", "#7AB6F0"),
+            "SELESAI": ("SELESAI", PALETTE["success"]),
+            "GAGAL": ("GAGAL", PALETTE["danger"]),
+            "STOP": ("STOP", PALETTE["warning"]),
         }
-        self.status.setText(status_map.get(self.part.status, self.part.status))
+        lbl, col = status_map.get(self.part.status, (self.part.status, PALETTE["text"]))
+        self.status.setText(lbl)
+        self.status.setStyleSheet(f"color:{col}; font-weight:700;")
+
         if self.part.output:
-            self.file_label.setText("✓ " + self.part.output)
+            self.file_label.setText(self.part.output)
         elif self.part.status == "GAGAL" and self.part.error:
-            self.file_label.setText("✕ " + self.part.error[:120])
+            self.file_label.setText(self.part.error[:120])
         else:
             self.file_label.setText(self.part.file_stem + ".wav")
 
@@ -406,7 +436,8 @@ class EditDialog(QDialog):
         self.setWindowTitle(f"Edit {part.label}")
         self.resize(760, 430)
         layout = QVBoxLayout(self)
-        info = QLabel(f"{part.label}   [{part.start} → {part.end}]")
+        info = QLabel(f"{part.label}   [{part.start} -> {part.end}]")
+        info.setFont(monospace_font(10, bold=True))
         layout.addWidget(info)
         self.editor = QTextEdit()
         self.editor.setPlainText(part.text)
@@ -422,7 +453,7 @@ class EditDialog(QDialog):
 
 
 class VoiceTab(QWidget):
-    """Tab 3: JIMAT BUNSHIN — Voice Over synthesis with persistent VoxCPM2 FIXED10 engine."""
+    """Tab 3: JIMAT BUNSHIN - Voice Over synthesis with optimized VoxCPM2 FIXED10 engine."""
 
     vo_updated = Signal()
     sync_requested = Signal()
@@ -445,12 +476,13 @@ class VoiceTab(QWidget):
         self._cards_by_stem: dict[str, PartCard] = {}
         self._latest_segments: list[TimestampSegment] = []
         self._latest_outro: str = ""
+        self._active_part_pct = 0
         self._build_ui()
 
     def _hint_label(self, text: str) -> QLabel:
         x = QLabel(text)
         x.setWordWrap(True)
-        x.setStyleSheet("color:#8f9aa6;")
+        x.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:12px;")
         return x
 
     def _build_ui(self):
@@ -458,59 +490,69 @@ class VoiceTab(QWidget):
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(10)
 
-        # Voice reference panel
+        # Voice Reference Panel
         ref = QFrame()
         ref.setObjectName("Panel")
         rl = QVBoxLayout(ref)
+        rl.setContentsMargins(12, 10, 12, 10)
         rtop = QHBoxLayout()
-        rtop.addWidget(QLabel("🎙 VOICE REFERENCE (1 Reference → Semua Part)"))
+        rtop.setSpacing(8)
+        ref_title = QLabel("VOICE REFERENCE (1 Reference -> Semua Part)")
+        ref_title.setStyleSheet("font-weight:700;")
+        rtop.addWidget(ref_title)
         rtop.addStretch()
         self.engine_badge = QLabel("Engine: Belum Dimuat")
-        self.engine_badge.setStyleSheet("color:#9aa6b2; margin-right:8px;")
+        self.engine_badge.setStyleSheet(f"color:{PALETTE['text_muted']}; margin-right:6px;")
         rtop.addWidget(self.engine_badge)
         self.ref_label = QLabel("Belum ada reference")
+        self.ref_label.setFont(monospace_font(9))
+        self.ref_label.setStyleSheet(f"color:{PALETTE['text_muted']};")
         rtop.addWidget(self.ref_label)
-        choose = QPushButton("Pilih WAV")
+        choose = AnimatedButton("Pilih WAV", icon_name="mic", variant="secondary")
         choose.clicked.connect(self.choose_reference)
         rtop.addWidget(choose)
         rl.addLayout(rtop)
 
         self.transcript = QTextEdit()
         self.transcript.setPlaceholderText(
-            "Transcript reference (opsional; hanya dipakai jika mode Ultimate Cloning diaktifkan)…"
+            "Transcript reference (opsional; hanya dipakai jika mode Ultimate Cloning diaktifkan)..."
         )
-        self.transcript.setMaximumHeight(68)
+        self.transcript.setMaximumHeight(64)
         rl.addWidget(self.transcript)
         self.ultimate_clone = QCheckBox("Gunakan transcript reference untuk Ultimate Cloning (lebih berat)")
         self.ultimate_clone.setChecked(False)
         rl.addWidget(self.ultimate_clone)
         rl.addWidget(
             self._hint_label(
-                "Mode aman default: reference WAV saja (isolated cloning) + reuse model di VRAM + support marker [PAUSE:0.5]."
+                "Mode default aman memakai isolated reference cloning dengan prompt cache + dukungan marker [PAUSE:0.5]."
             )
         )
         root.addWidget(ref)
 
-        # Script & Split controls
+        # Script & Split Controls
         script_panel = QFrame()
         script_panel.setObjectName("Panel")
         sl = QVBoxLayout(script_panel)
+        sl.setContentsMargins(12, 10, 12, 10)
         s_head = QHBoxLayout()
-        s_head.addWidget(QLabel("📝 SKRIP NARASI VO"))
+        sh_lbl = QLabel("SKRIP NARASI VO")
+        sh_lbl.setStyleSheet("font-weight:700;")
+        s_head.addWidget(sh_lbl)
         s_head.addStretch()
-        self.sync_btn = QPushButton("🔗 Sinkron dari Tab Timestamp")
+        self.sync_btn = AnimatedButton("Sinkron dari Tab Timestamp", icon_name="link", variant="secondary", compact=True)
         self.sync_btn.clicked.connect(self.sync_requested.emit)
         s_head.addWidget(self.sync_btn)
         sl.addLayout(s_head)
 
         self.script = QTextEdit()
         self.script.setPlaceholderText(
-            "Otomatis tersinkron dengan skrip dari Tab 1 / 01_INPUT\\skrip, atau paste manual di sini."
+            "Otomatis tersinkron dengan skrip dari Tahap 01 / 01_INPUT\\skrip, atau paste manual di sini."
         )
-        self.script.setMaximumHeight(105)
+        self.script.setMaximumHeight(100)
         sl.addWidget(self.script)
 
         controls = QHBoxLayout()
+        controls.setSpacing(8)
         controls.addWidget(QLabel("Maks. kata/Part:"))
         self.word_limit = QSpinBox()
         self.word_limit.setRange(50, 1000)
@@ -519,9 +561,11 @@ class VoiceTab(QWidget):
 
         controls.addWidget(QLabel("Steps:"))
         self.steps_spin = QSpinBox()
-        self.steps_spin.setRange(8, 30)
-        self.steps_spin.setValue(20)
-        self.steps_spin.setToolTip("Diffusion steps VoxCPM2 (default FIXED10: 20 steps untuk stabilitas tinggi).")
+        self.steps_spin.setRange(6, 30)
+        self.steps_spin.setValue(_detect_default_steps())
+        self.steps_spin.setToolTip(
+            "Diffusion steps VoxCPM2 (otomatis 20 di GPU CUDA NVIDIA, 10 cepat & jernih di CPU)."
+        )
         controls.addWidget(self.steps_spin)
 
         self.timestamp_mode = QCheckBox("Pakai timestamp")
@@ -535,74 +579,77 @@ class VoiceTab(QWidget):
         controls.addWidget(QLabel("Speed VO:"))
         self.speed_combo = QComboBox()
         speed_options = [
-            ("0.75×  Sangat Lambat", 0.75),
-            ("0.85×  Lambat", 0.85),
-            ("0.90×", 0.90),
-            ("1.00×  Normal", 1.00),
-            ("1.10×", 1.10),
-            ("1.15×", 1.15),
-            ("1.25×  Cepat", 1.25),
-            ("1.50×  Sangat Cepat", 1.50),
+            ("0.75x  Sangat Lambat", 0.75),
+            ("0.85x  Lambat", 0.85),
+            ("0.90x", 0.90),
+            ("1.00x  Normal", 1.00),
+            ("1.10x", 1.10),
+            ("1.15x", 1.15),
+            ("1.25x  Cepat", 1.25),
+            ("1.50x  Sangat Cepat", 1.50),
         ]
         for label, value in speed_options:
             self.speed_combo.addItem(label, value)
         self.speed_combo.setCurrentIndex(3)
         controls.addWidget(self.speed_combo)
 
-        split_btn = QPushButton("⚡ AUTO SPLIT")
+        split_btn = AnimatedButton("Auto Split", icon_name="extract", variant="secondary", compact=True)
         split_btn.clicked.connect(self.auto_split)
         controls.addWidget(split_btn)
         controls.addStretch()
         sl.addLayout(controls)
         root.addWidget(script_panel)
 
-        # Overview & Generation controls
+        # Overview & Generation Controls
         overview = QFrame()
         overview.setObjectName("Panel")
         ol = QVBoxLayout(overview)
+        ol.setContentsMargins(12, 10, 12, 10)
+        ol.setSpacing(8)
         top = QHBoxLayout()
         self.overall_label = QLabel("0 / 0 PART SELESAI")
         self.overall_label.setObjectName("Overview")
         top.addWidget(self.overall_label)
         top.addStretch()
-        self.stats = QLabel("SELESAI 0   •   PROSES 0   •   MENUNGGU 0   •   GAGAL 0")
+        self.stats = QLabel("SELESAI 0  |  PROSES 0  |  MENUNGGU 0  |  GAGAL 0")
+        self.stats.setStyleSheet(f"color:{PALETTE['text_muted']};")
         top.addWidget(self.stats)
         ol.addLayout(top)
 
-        self.overall_bar = QProgressBar()
-        self.overall_bar.setValue(0)
+        self.overall_bar = AnimatedProgressBar()
         ol.addWidget(self.overall_bar)
 
         buttons = QHBoxLayout()
-        self.generate_all_btn = QPushButton("▶ GENERATE ALL VO")
+        buttons.setSpacing(8)
+        self.generate_all_btn = AnimatedButton("Generate All VO", icon_name="play", variant="primary")
         self.generate_all_btn.clicked.connect(self.generate_all)
         buttons.addWidget(self.generate_all_btn)
 
-        self.pause_btn = QPushButton("⏸ PAUSE")
+        self.pause_btn = AnimatedButton("Pause", icon_name="pause", variant="secondary")
         self.pause_btn.setEnabled(False)
         self.pause_btn.clicked.connect(self.toggle_pause)
         buttons.addWidget(self.pause_btn)
 
-        self.stop_btn = QPushButton("■ STOP")
+        self.stop_btn = AnimatedButton("Stop", icon_name="stop", variant="danger")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_queue)
         buttons.addWidget(self.stop_btn)
 
-        retry = QPushButton("↻ RETRY FAILED")
+        retry = AnimatedButton("Retry Gagal", icon_name="retry", variant="ghost")
         retry.clicked.connect(self.retry_failed)
         buttons.addWidget(retry)
 
         buttons.addStretch()
         self.output_label = QLabel("")
-        self.output_label.setStyleSheet("color:#8f9aa6;")
+        self.output_label.setStyleSheet(f"color:{PALETTE['text_muted']};")
         buttons.addWidget(self.output_label)
-        output = QPushButton("📁 OUTPUT VO")
+        output = AnimatedButton("Folder VO", icon_name="folder", variant="secondary")
         output.clicked.connect(self.choose_output)
         buttons.addWidget(output)
         ol.addLayout(buttons)
         root.addWidget(overview)
 
-        # Scrollable cards
+        # Scrollable Cards
         self.scroll = QScrollArea()
         self.scroll.setObjectName("PartScroll")
         self.scroll.setWidgetResizable(True)
@@ -727,15 +774,15 @@ class VoiceTab(QWidget):
         if not self.parts:
             QMessageBox.warning(
                 self,
-                "Tidak ada Part",
+                "Tidak Ada Part",
                 "Tidak ditemukan minimal dua timestamp dengan narasi di antaranya.\n\n"
                 "Format yang didukung: [01:37] atau [00:01:37]",
             )
         else:
             QMessageBox.information(
                 self,
-                "Parsing selesai",
-                f"Ditemukan {len(self.parts)} Part yang siap dicek.",
+                "Parsing Selesai",
+                f"Ditemukan {len(self.parts)} Part yang siap digenerate.",
             )
 
     def refresh_cards(self):
@@ -745,18 +792,13 @@ class VoiceTab(QWidget):
             w = item.widget()
             if w:
                 w.deleteLater()
-        for i, part in enumerate(self.parts):
+        for part in self.parts:
             card = PartCard(part)
             card.edit_requested.connect(self.edit_part)
             card.generate_requested.connect(self.generate_one)
             card.open_requested.connect(self.open_wav)
             self._cards_by_stem[part.file_stem] = card
             self.cards_layout.addWidget(card)
-            if i < len(self.parts) - 1:
-                arrow = QLabel("↓")
-                arrow.setAlignment(Qt.AlignCenter)
-                arrow.setStyleSheet("font-size:20px; color:#687482;")
-                self.cards_layout.addWidget(arrow)
         self.update_overview()
 
     def _refresh_single_card(self, part):
@@ -787,10 +829,11 @@ class VoiceTab(QWidget):
         proc = sum(p.status == "PROSES" for p in self.parts)
         wait = sum(p.status == "MENUNGGU" for p in self.parts)
         fail = sum(p.status == "GAGAL" for p in self.parts)
-        percent = int(done / total * 100) if total else 0
+        frac = (self._active_part_pct / 100.0) if (proc > 0 and self._active_part_pct > 0) else 0.0
+        percent = min(100, int(((done + frac) / total) * 100)) if total else 0
         self.overall_label.setText(f"{done} / {total} PART SELESAI")
         self.overall_bar.setValue(percent)
-        self.stats.setText(f"SELESAI {done}   •   PROSES {proc}   •   MENUNGGU {wait}   •   GAGAL {fail}")
+        self.stats.setText(f"SELESAI {done}  |  PROSES {proc}  |  MENUNGGU {wait}  |  GAGAL {fail}")
 
     def ensure_engine(self):
         if VoxCPMEngine is None:
@@ -812,7 +855,7 @@ class VoiceTab(QWidget):
 
     def generate_all(self):
         if not self.parts:
-            QMessageBox.warning(self, "Belum ada Part", "Sinkron dari Tab Timestamp atau klik AUTO SPLIT.")
+            QMessageBox.warning(self, "Belum ada Part", "Sinkron dari Tab Timestamp atau klik Auto Split.")
             return
         if self._is_generation_running():
             return
@@ -828,6 +871,7 @@ class VoiceTab(QWidget):
         self.speed_rate = float(self.speed_combo.currentData() or 1.0)
         self.paused = False
         self.stopped = False
+        self._active_part_pct = 0
         self.pause_event.clear()
         self.stop_event.clear()
 
@@ -850,6 +894,7 @@ class VoiceTab(QWidget):
         self.worker_thread.started.connect(self.worker.run)
         self.worker.part_updated.connect(self._on_worker_part_update)
         self.worker.part_progress.connect(self._on_worker_part_progress)
+        self.worker.engine_loading.connect(self._on_engine_loading)
         self.worker.engine_loaded.connect(self._on_engine_loaded)
         self.worker.fatal.connect(self._on_worker_fatal)
         self.worker.finished.connect(self._on_worker_finished)
@@ -858,30 +903,47 @@ class VoiceTab(QWidget):
         self._set_generation_ui(True)
         self.worker_thread.start()
 
+    def _on_engine_loading(self):
+        self.engine_badge.setText("Engine: Memuat VoxCPM2...")
+        self.engine_badge.setStyleSheet(f"color:{PALETTE['warning']}; font-weight:700; margin-right:6px;")
+
     def _on_engine_loaded(self, engine):
         self.shared_engine = engine
-        self.engine_badge.setText("Engine: ✓ Siap di VRAM")
-        self.engine_badge.setStyleSheet("color:#6de39e; font-weight:700; margin-right:8px;")
+        env = engine.check_environment()
+        dev = str(env.get("device", "cpu")).upper()
+        dtype = str(env.get("dtype", "float32"))
+        if env.get("cuda_available"):
+            gpu = env.get("gpu", "CUDA")
+            label = f"Engine: Siap | {dev} {dtype} ({gpu})"
+        else:
+            threads = env.get("cpu_threads", "auto")
+            label = f"Engine: Siap | CPU {dtype} ({threads}T)"
+        self.engine_badge.setText(label)
+        self.engine_badge.setStyleSheet(f"color:{PALETTE['success']}; font-weight:700; margin-right:6px;")
 
     def _set_generation_ui(self, running):
         self.generate_all_btn.setEnabled(not running)
         self.pause_btn.setEnabled(running)
         self.stop_btn.setEnabled(running)
-        self.pause_btn.setText("⏸ PAUSE")
+        self.pause_btn.setText("Pause")
 
     def _on_worker_part_progress(self, part, pct: int):
         part.progress = int(pct)
+        self._active_part_pct = int(pct)
         self._refresh_single_card(part)
 
     def _on_worker_part_update(self, part):
+        if part.status in ("SELESAI", "GAGAL", "STOP"):
+            self._active_part_pct = 0
         self._refresh_single_card(part)
         self.vo_updated.emit()
 
     def _on_worker_fatal(self, message):
-        QMessageBox.critical(self, "Generate gagal", message)
+        QMessageBox.critical(self, "Generate Gagal", message)
 
     def _on_worker_finished(self):
         self.paused = False
+        self._active_part_pct = 0
         self.stopped = self.stop_event.is_set()
         self._set_generation_ui(False)
         self.update_overview()
@@ -903,10 +965,10 @@ class VoiceTab(QWidget):
         self.paused = not self.paused
         if self.paused:
             self.pause_event.set()
-            self.pause_btn.setText("▶ RESUME")
+            self.pause_btn.setText("Resume")
         else:
             self.pause_event.clear()
-            self.pause_btn.setText("⏸ PAUSE")
+            self.pause_btn.setText("Pause")
 
     def stop_queue(self):
         if not self._is_generation_running():
@@ -915,7 +977,7 @@ class VoiceTab(QWidget):
         self.stop_event.set()
         self.pause_event.clear()
         self.paused = False
-        self.pause_btn.setText("⏸ PAUSE")
+        self.pause_btn.setText("Pause")
 
     def retry_failed(self):
         for p in self.parts:

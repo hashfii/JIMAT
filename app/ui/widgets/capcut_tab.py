@@ -1,14 +1,13 @@
 import os
 
-from PySide6.QtGui import QColor
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QMessageBox,
-    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -17,10 +16,11 @@ from PySide6.QtWidgets import (
 
 from core.capcut_packager import build_capcut_rows, write_capcut_csv, write_capcut_summary
 from core.timestamp_engine import TimestampSegment
+from ui.motion import PALETTE, AnimatedButton, monospace_font
 
 
 class CapCutTab(QWidget):
-    """Tab 4: OUTPUT SIAP CAPCUT — Chronological Video + VO alignment & summary."""
+    """Tab 4: OUTPUT SIAP CAPCUT - Chronological Video + VO alignment & summary."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -43,41 +43,44 @@ class CapCutTab(QWidget):
         header = QFrame()
         header.setObjectName("Panel")
         hl = QVBoxLayout(header)
+        hl.setContentsMargins(12, 10, 12, 10)
+        hl.setSpacing(8)
 
         top = QHBoxLayout()
-        self.summary_label = QLabel("📦 Belum ada data timeline")
+        self.summary_label = QLabel("Belum ada data timeline")
         self.summary_label.setObjectName("Overview")
         top.addWidget(self.summary_label, 1)
 
         self.path_label = QLabel("")
-        self.path_label.setStyleSheet("color:#8f9aa6;")
+        self.path_label.setStyleSheet(f"color:{PALETTE['text_muted']}; font-size:11px;")
         top.addWidget(self.path_label)
         hl.addLayout(top)
 
         btns = QHBoxLayout()
-        refresh_btn = QPushButton("🔄 Refresh")
+        btns.setSpacing(8)
+        refresh_btn = AnimatedButton("Refresh", icon_name="refresh", variant="ghost")
         refresh_btn.clicked.connect(self.refresh_table)
         btns.addWidget(refresh_btn)
 
-        gen_md_btn = QPushButton("📝 Generate CAPCUT_SUMMARY.md")
+        gen_md_btn = AnimatedButton("Generate CAPCUT_SUMMARY.md", icon_name="file", variant="primary")
         gen_md_btn.clicked.connect(self.generate_summary_file)
         btns.addWidget(gen_md_btn)
 
-        gen_csv_btn = QPushButton("📊 Export CSV")
+        gen_csv_btn = AnimatedButton("Export CSV", icon_name="export", variant="secondary")
         gen_csv_btn.clicked.connect(self.generate_csv_file)
         btns.addWidget(gen_csv_btn)
 
         btns.addStretch()
 
-        open_vid_btn = QPushButton("📁 Buka 01_VIDEO_CLIPS")
+        open_vid_btn = AnimatedButton("Buka 01_VIDEO_CLIPS", icon_name="film", variant="secondary")
         open_vid_btn.clicked.connect(lambda: self._open_dir(self.video_dir))
         btns.addWidget(open_vid_btn)
 
-        open_vo_btn = QPushButton("📁 Buka 02_AUDIO_VO")
+        open_vo_btn = AnimatedButton("Buka 02_AUDIO_VO", icon_name="mic", variant="secondary")
         open_vo_btn.clicked.connect(lambda: self._open_dir(self.audio_dir))
         btns.addWidget(open_vo_btn)
 
-        open_proj_btn = QPushButton("📁 Buka Folder CapCut")
+        open_proj_btn = AnimatedButton("Buka Folder CapCut", icon_name="folder", variant="ghost")
         open_proj_btn.clicked.connect(lambda: self._open_dir(self.project_dir))
         btns.addWidget(open_proj_btn)
         hl.addLayout(btns)
@@ -86,11 +89,13 @@ class CapCutTab(QWidget):
         table_panel = QFrame()
         table_panel.setObjectName("Panel")
         tl = QVBoxLayout(table_panel)
+        tl.setContentsMargins(12, 10, 12, 10)
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels([
             "#", "Klip Video", "Mode", "Timestamp", "Durasi Klip", "Audio VO", "Durasi VO", "Status & Catatan"
         ])
         self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
         hdr = self.table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
@@ -106,17 +111,18 @@ class CapCutTab(QWidget):
         checklist = QFrame()
         checklist.setObjectName("Panel")
         cl = QVBoxLayout(checklist)
-        title = QLabel("🎬 ALUR CAPCUT → EXPORT FINAL")
-        title.setStyleSheet("font-weight:800;")
+        cl.setContentsMargins(12, 10, 12, 10)
+        title = QLabel("ALUR CAPCUT -> EXPORT FINAL")
+        title.setStyleSheet("font-weight:700;")
         cl.addWidget(title)
         steps_lbl = QLabel(
             "1. Drag seluruh file dari 01_VIDEO_CLIPS/ ke track Video utama CapCut (urutan Part_001, Part_002, Part_002_VISUAL sudah kronologis).\n"
             "2. Drag seluruh file dari 02_AUDIO_VO/ ke track Audio sesuai nomor Part masing-masing.\n"
             "3. Editing Final: rapikan transisi, audio/BGM, visual klip *_VISUAL.mp4 (audio asli terjaga), dan subtitle.\n"
-            "4. Review Final: jika ada bagian kurang pas → Revisi di CapCut; jika Lolos → Export Video Final (DONE)."
+            "4. Review Final: jika ada bagian kurang pas, revisi di CapCut; jika lolos, Export Video Final (DONE)."
         )
         steps_lbl.setWordWrap(True)
-        steps_lbl.setStyleSheet("color:#b8c2cc;")
+        steps_lbl.setStyleSheet(f"color:{PALETTE['text_muted']};")
         cl.addWidget(steps_lbl)
         root.addWidget(checklist)
 
@@ -167,16 +173,18 @@ class CapCutTab(QWidget):
         est_vid_min = sum(r["video_duration"] for r in rows) / 60.0
         est_vo_min = sum(r["vo_duration"] for r in nar_rows) / 60.0
         self.summary_label.setText(
-            f"📦 Video: {ready_vid}/{total_vid} (~{est_vid_min:.1f}m)   •   Audio VO: {ready_vo}/{total_vo} (~{est_vo_min:.1f}m)"
+            f"Video: {ready_vid}/{total_vid} (~{est_vid_min:.1f}m)  |  Audio VO: {ready_vo}/{total_vo} (~{est_vo_min:.1f}m)"
         )
 
+        mono = monospace_font(10)
         self.table.setRowCount(len(rows))
         for idx, r in enumerate(rows):
             num_it = QTableWidgetItem(str(idx + 1))
+            num_it.setFont(mono)
             num_it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(idx, 0, num_it)
 
-            vid_prefix = "✓ " if r["video_exists"] else "○ "
+            vid_prefix = "[OK] " if r["video_exists"] else "[ ] "
             vid_it = QTableWidgetItem(vid_prefix + r["video_file"])
             vid_it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(idx, 1, vid_it)
@@ -186,12 +194,14 @@ class CapCutTab(QWidget):
             mode_it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(idx, 2, mode_it)
 
-            ts_it = QTableWidgetItem(f"{r['start']} → {r['end']}")
+            ts_it = QTableWidgetItem(f"{r['start']} -> {r['end']}")
+            ts_it.setFont(mono)
             ts_it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(idx, 3, ts_it)
 
             vd_prefix = "" if r["video_duration_is_actual"] else "~"
             vd_it = QTableWidgetItem(f"{vd_prefix}{r['video_duration']:.1f}s")
+            vd_it.setFont(mono)
             vd_it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(idx, 4, vd_it)
 
@@ -199,7 +209,7 @@ class CapCutTab(QWidget):
                 au_txt = "-"
                 vo_dur_txt = "-"
             else:
-                au_prefix = "✓ " if r["vo_exists"] else "○ "
+                au_prefix = "[OK] " if r["vo_exists"] else "[ ] "
                 au_txt = au_prefix + r["audio_display"]
                 vo_p = "" if r["vo_duration_is_actual"] else "~"
                 vo_dur_txt = f"{vo_p}{r['vo_duration']:.1f}s"
@@ -209,6 +219,7 @@ class CapCutTab(QWidget):
             self.table.setItem(idx, 5, au_it)
 
             vo_it = QTableWidgetItem(vo_dur_txt)
+            vo_it.setFont(mono)
             vo_it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             self.table.setItem(idx, 6, vo_it)
 
@@ -216,15 +227,15 @@ class CapCutTab(QWidget):
             st_it = QTableWidgetItem(f"{r['sync_status']}{note_part}")
             st_it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             if "Siap" in r["sync_status"]:
-                st_it.setForeground(QColor("#6de39e"))
+                st_it.setForeground(QColor(PALETTE["success"]))
             elif "Video < VO" in r["sync_status"]:
-                st_it.setForeground(QColor("#ffd180"))
+                st_it.setForeground(QColor(PALETTE["warning"]))
             else:
-                st_it.setForeground(QColor("#9aa6b2"))
+                st_it.setForeground(QColor(PALETTE["text_muted"]))
             self.table.setItem(idx, 7, st_it)
 
             if r["kind"] == "visual_gap":
-                bg = QColor("#18222e")
+                bg = QColor("#221E1A")
                 for c in range(8):
                     it = self.table.item(idx, c)
                     if it:

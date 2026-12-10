@@ -260,6 +260,25 @@ LANGKAH 6 - EDITING FINAL DI CAPCUT
 7. UPDATE LOGS
 ================================================================================
 
+[v4.4] - 2026-12-10
+- Perbaikan Total Deadlock Pemotongan Video (core\video_cutter.py):
+  Memperbaiki proses cutting yang stuck/macet dengan membaca stderr/stdout
+  ffmpeg terus-menerus di thread terpisah (-nostdin + -progress pipe:1),
+  sehingga progress klip UTUH dan progress bar utama bergerak real-time.
+- Auto-Deteksi Encoder GPU / iGPU / CPU (video_cutter.py & video_tab.py):
+  Mendeteksi NVIDIA (h264_nvenc), AMD GPU/iGPU (h264_amf dengan probe 720p &
+  -usage transcoding), serta Intel Arc/Spark & iGPU (h264_qsv). Bila iGPU
+  terbukti lemah saat benchmark awal, otomatis fallback ke CPU (libx264).
+- Percepatan Voice Cloning VoxCPM2 (voxcpm_engine.py & voice_tab.py):
+  Auto-switch CPU ke float32 bila bfloat16 lambat di CPU standar, perbaikan
+  prompt cache pada tts_model (reference WAV cukup di-encode 1x per sesi),
+  nonaktifkan warmup torch.compile di CPU, serta default Steps adaptif (20 CUDA
+  / 10 CPU).
+- Perombakan UI Workstation + Animasi Halus (ui\motion.py & seluruh tab):
+  Desain Warm Obsidian bebas emoji AI-slop, AnimatedButton 60fps (hover
+  smooth, efek tekan skala, & ripple klik), AnimatedStageBar terpadu bergeser
+  halus, AnimatedProgressBar, dan font monospace tabular untuk timestamp.
+
 [v4.3] - 2026-12-10
 - Installer 1-Klik untuk Pemula (Setup.bat):
   Menambahkan Setup.bat di folder root agar pengguna awam cukup klik 2x untuk

@@ -1,8 +1,10 @@
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -32,8 +34,28 @@ from core.timestamp_engine import (
 
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _PROBE_CACHE: dict[tuple[str, int, int], dict] = {}
-_ENCODER_CACHE: dict[str, list[str]] = {}
+_GPU_CACHE: list[dict] | None = None
+_PROFILE_CACHE: dict[str, dict] = {}
 _CACHE_LOCK = threading.Lock()
+
+_HW_ENCODERS = ("h264_nvenc", "h264_amf", "h264_qsv")
+_VIRTUAL_GPU_RE = re.compile(
+    r"microsoft\s+basic|parsec|virtual|rdp|citrix|vmware|virtualbox|indirect\s+display|spacedesk|mirror",
+    re.I,
+)
+_AMD_DEDICATED_RE = re.compile(
+    r"\bRX\s*\d|Radeon\s+Pro|FirePro|\bR[79]\s*\d|\bHD\s*7[789]\d|\bHD\s*8\d{3}|Vega\s*(?:56|64|Frontier)|\bW\d{4}",
+    re.I,
+)
+_AMD_IGPU_RE = re.compile(
+    r"Radeon\(TM\)\s+Graphics|\bRadeon\s+Graphics\b|Vega\s*(?:3|6|7|8|9|10|11)\b|Radeon\s+(?:610|660|680|740|760|780|840|860|880|890)M\b|780M|760M|680M|890M",
+    re.I,
+)
+_INTEL_DEDICATED_RE = re.compile(
+    r"\bArc\s+[AB]\d{3}|\bArc\s+Pro|\bDG[12]\b|\bSpark",
+    re.I,
+)
+_OUT_TIME_RE = re.compile(r"^(\d+):(\d+):(\d+(?:\.\d+)?)$")
 
 
 def _find_binary(name: str) -> str | None:
@@ -73,9 +95,106 @@ def find_ffprobe() -> str | None:
     return _find_binary("ffprobe")
 
 
-def get_recommended_workers() -> int:
-    cpus = os.cpu_count() or 4
-    return min(4, max(1, cpus // 2))
+def classify_gpu_adapter(name: str, compat: str = "", vram_bytes: int = 0) -> dict | None:
+    """Classify a display adapter into vendor, tier (1=Dedicated, 2=iGPU), and FFmpeg encoder."""
+    raw_name = str(name or "").strip()
+    raw_compat = str(compat or "").strip()
+    if not raw_name:
+        return None
+    if _VIRTUAL_GPU_RE.search(raw_name):
+        return None
+
+    low = f"{raw_name} {raw_compat}".lower()
+    if any(tok in low for tok in ("nvidia", "geforce", "rtx", "gtx", "quadro", "tesla")):
+        return {
+            "name": raw_name,
+            "vendor": "nvidia",
+            "tier": 1,
+            "tier_label": "GPU Dedikasi",
+            "encoder": "h264_nvenc",
+            "vram_bytes": int(vram_bytes or 0),
+        }
+    if any(tok in low for tok in ("amd", "radeon", "advanced micro devices", "ati ")):
+        is_igpu_name = bool(_AMD_IGPU_RE.search(raw_name))
+        is_dgpu = bool(_AMD_DEDICATED_RE.search(raw_name)) or (
+            int(vram_bytes or 0) >= 2_000_000_000 and not is_igpu_name
+        )
+        return {
+            "name": raw_name,
+            "vendor": "amd",
+            "tier": 1 if is_dgpu else 2,
+            "tier_label": "GPU Dedikasi" if is_dgpu else "iGPU",
+            "encoder": "h264_amf",
+            "vram_bytes": int(vram_bytes or 0),
+        }
+    if "intel" in low or "iris" in low or "uhd graphics" in low or "hd graphics" in low or "arc" in low:
+        is_dgpu = bool(_INTEL_DEDICATED_RE.search(raw_name))
+        return {
+            "name": raw_name,
+            "vendor": "intel",
+            "tier": 1 if is_dgpu else 2,
+            "tier_label": "GPU Dedikasi" if is_dgpu else "iGPU",
+            "encoder": "h264_qsv",
+            "vram_bytes": int(vram_bytes or 0),
+        }
+    return {
+        "name": raw_name,
+        "vendor": "other",
+        "tier": 3,
+        "tier_label": "Lainnya",
+        "encoder": "libx264",
+        "vram_bytes": int(vram_bytes or 0),
+    }
+
+
+def detect_gpu_adapters(force_refresh: bool = False) -> list[dict]:
+    """Enumerate physical GPU/iGPU adapters on Windows (cached)."""
+    global _GPU_CACHE
+    with _CACHE_LOCK:
+        if not force_refresh and _GPU_CACHE is not None:
+            return [dict(a) for a in _GPU_CACHE]
+
+    adapters: list[dict] = []
+    if os.name == "nt":
+        ps_cmd = (
+            "$ErrorActionPreference='SilentlyContinue'; "
+            "Get-CimInstance Win32_VideoController | "
+            "Select-Object Name,AdapterCompatibility,AdapterRAM,Status | ConvertTo-Json -Compress"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_SUBPROCESS_FLAGS,
+                timeout=6,
+            )
+            raw = (proc.stdout or "").strip()
+            if raw:
+                parsed = json.loads(raw)
+                items = parsed if isinstance(parsed, list) else [parsed]
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    status = str(item.get("Status") or "OK").strip().upper()
+                    if status and status not in ("OK", "UNKNOWN"):
+                        continue
+                    info = classify_gpu_adapter(
+                        name=item.get("Name") or "",
+                        compat=item.get("AdapterCompatibility") or "",
+                        vram_bytes=int(item.get("AdapterRAM") or 0),
+                    )
+                    if info is not None:
+                        adapters.append(info)
+        except Exception:
+            pass
+
+    adapters.sort(key=lambda a: (a["tier"], {"nvidia": 0, "amd": 1, "intel": 2}.get(a["vendor"], 3)))
+    with _CACHE_LOCK:
+        _GPU_CACHE = [dict(a) for a in adapters]
+    return adapters
 
 
 def probe_video_info(video_path: str | Path) -> dict | None:
@@ -152,69 +271,199 @@ def probe_video_duration(video_path: str | Path) -> float | None:
     return None
 
 
-def detect_available_encoders() -> list[str]:
-    """Detect and verify working H.264 encoders (GPU hardware encoders + libx264)."""
-    ffmpeg = find_ffmpeg()
-    if not ffmpeg:
-        return ["libx264"]
-
-    with _CACHE_LOCK:
-        cached = _ENCODER_CACHE.get(ffmpeg)
-        if cached is not None:
-            return list(cached)
-
-    verified: list[str] = []
+def _probe_encoder_fps(ffmpeg: str, encoder: str, preset: str = "fast") -> float | None:
+    """Benchmark encoder at real 720p resolution so AMF/QSV/NVENC init reliably and report FPS."""
+    enc_args = build_video_encode_args(encoder, crf=23, preset=preset)
+    cmd = [
+        ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=0.67",
+        "-frames:v", "20",
+        *enc_args,
+        "-f", "null", "-",
+    ]
+    t0 = time.perf_counter()
     try:
         proc = subprocess.run(
-            [ffmpeg, "-hide_banner", "-encoders"],
-            capture_output=True,
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
             creationflags=_SUBPROCESS_FLAGS,
             timeout=10,
         )
-        listed = proc.stdout or ""
+        if proc.returncode != 0:
+            return None
+        elapsed = max(0.01, time.perf_counter() - t0)
+        return round(20.0 / elapsed, 1)
     except Exception:
-        listed = ""
+        return None
 
-    for hw_enc in ("h264_nvenc", "h264_qsv", "h264_amf"):
-        if hw_enc not in listed:
-            continue
+
+def get_recommended_workers(encoder: str = "auto") -> int:
+    """Return optimal parallel chunk worker count for the active encoder."""
+    enc = (encoder or "auto").strip().lower()
+    if enc == "auto":
+        enc = resolve_video_encoder("auto")
+    if enc in _HW_ENCODERS:
+        # Hardware video engines saturate cleanly at 2 parallel streams without driver contention
+        return 2
+    cpus = os.cpu_count() or 4
+    return min(4, max(1, cpus // 2))
+
+
+def detect_encoder_profile(
+    force_refresh: bool = False,
+    _adapters: list[dict] | None = None,
+    _listed_encoders: str | None = None,
+    _prober=None,
+) -> dict:
+    """Detect GPU/iGPU/CPU capabilities, benchmark candidate encoders at 720p, and select the fastest reliable one."""
+    custom_probe = _adapters is not None or _listed_encoders is not None or _prober is not None
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg and not custom_probe:
+        return {
+            "selected": "libx264",
+            "selected_gpu": "CPU",
+            "selected_tier": "CPU",
+            "reason": "ffmpeg belum ditemukan; fallback ke libx264",
+            "available": ["libx264"],
+            "benchmarks": {},
+            "gpus": [],
+            "recommended_workers": get_recommended_workers("libx264"),
+        }
+
+    if not custom_probe and not force_refresh:
+        with _CACHE_LOCK:
+            cached = _PROFILE_CACHE.get(ffmpeg)
+            if cached is not None:
+                return dict(cached)
+
+    if _listed_encoders is not None:
+        listed = _listed_encoders
+    else:
         try:
-            test = subprocess.run(
-                [
-                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "color=black:s=64x64:d=0.1",
-                    "-c:v", hw_enc, "-frames:v", "2", "-f", "null", "-",
-                ],
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-encoders"],
                 capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 creationflags=_SUBPROCESS_FLAGS,
                 timeout=8,
             )
-            if test.returncode == 0:
-                verified.append(hw_enc)
+            listed = proc.stdout or ""
         except Exception:
-            pass
+            listed = ""
 
-    if "libx264" in listed or not verified:
-        verified.append("libx264")
+    adapters = list(_adapters) if _adapters is not None else detect_gpu_adapters(force_refresh=force_refresh)
+    probe_fn = _prober if _prober is not None else (lambda enc: _probe_encoder_fps(ffmpeg, enc))
 
-    with _CACHE_LOCK:
-        _ENCODER_CACHE[ffmpeg] = verified
-    return list(verified)
+    # Map installed GPUs by encoder name keeping strongest tier per encoder
+    enc_best_adapter: dict[str, dict] = {}
+    for ad in adapters:
+        enc = ad.get("encoder")
+        if enc in _HW_ENCODERS:
+            prev = enc_best_adapter.get(enc)
+            if prev is None or ad["tier"] < prev["tier"]:
+                enc_best_adapter[enc] = ad
+
+    # Build probe order: Tier 1 Dedicated GPUs -> Tier 2 iGPUs -> unlisted HW fallback
+    tier1_order: list[str] = []
+    tier2_order: list[str] = []
+    for enc in _HW_ENCODERS:
+        if enc not in listed:
+            continue
+        ad = enc_best_adapter.get(enc)
+        if ad is not None:
+            if ad["tier"] == 1:
+                tier1_order.append(enc)
+            else:
+                tier2_order.append(enc)
+        elif not adapters:
+            # If WMI adapter lookup returned nothing, still probe available HW encoders cautiously
+            tier2_order.append(enc)
+
+    verified_hw: list[str] = []
+    benchmarks: dict[str, float] = {}
+
+    for enc in tier1_order + tier2_order:
+        fps = probe_fn(enc)
+        if fps is not None:
+            verified_hw.append(enc)
+            benchmarks[enc] = float(fps)
+
+    available = list(verified_hw)
+    if "libx264" in listed or not available:
+        available.append("libx264")
+
+    selected = "libx264"
+    selected_gpu = "CPU"
+    selected_tier = "CPU"
+    reason = "Tidak ada GPU encoder aktif, menggunakan CPU (libx264)"
+
+    chosen_tier1 = next((e for e in tier1_order if e in benchmarks and benchmarks[e] >= 30.0), None)
+    if chosen_tier1 is not None:
+        ad = enc_best_adapter.get(chosen_tier1, {})
+        fps_val = benchmarks[chosen_tier1]
+        selected = chosen_tier1
+        selected_gpu = ad.get("name", chosen_tier1.upper())
+        selected_tier = ad.get("tier_label", "GPU Dedikasi")
+        reason = f"Terdeteksi {selected_tier} ({selected_gpu}, ~{fps_val:.0f} fps)"
+    else:
+        igpu_candidates = [e for e in tier2_order if e in benchmarks]
+        if igpu_candidates:
+            best_igpu = max(igpu_candidates, key=lambda e: benchmarks[e])
+            igpu_fps = benchmarks[best_igpu]
+            cpu_fps = probe_fn("libx264")
+            if cpu_fps is not None:
+                benchmarks["libx264"] = float(cpu_fps)
+
+            ad = enc_best_adapter.get(best_igpu, {})
+            gpu_label = ad.get("name", best_igpu.upper())
+            if igpu_fps >= 35.0 and (cpu_fps is None or igpu_fps >= cpu_fps * 0.90):
+                selected = best_igpu
+                selected_gpu = gpu_label
+                selected_tier = ad.get("tier_label", "iGPU")
+                reason = f"Terdeteksi {selected_tier} ({gpu_label}, ~{igpu_fps:.0f} fps)"
+            else:
+                cpu_txt = f" vs CPU ~{cpu_fps:.0f} fps" if cpu_fps is not None else ""
+                selected = "libx264"
+                selected_gpu = "CPU"
+                selected_tier = "CPU"
+                reason = f"iGPU {gpu_label} lemah (~{igpu_fps:.0f} fps{cpu_txt}), otomatis pakai CPU (libx264)"
+
+    profile = {
+        "selected": selected,
+        "selected_gpu": selected_gpu,
+        "selected_tier": selected_tier,
+        "reason": reason,
+        "available": available,
+        "benchmarks": benchmarks,
+        "gpus": adapters,
+        "recommended_workers": 2 if selected in _HW_ENCODERS else min(4, max(1, (os.cpu_count() or 4) // 2)),
+    }
+
+    if not custom_probe and ffmpeg:
+        with _CACHE_LOCK:
+            _PROFILE_CACHE[ffmpeg] = dict(profile)
+    return profile
+
+
+def detect_available_encoders(force_refresh: bool = False) -> list[str]:
+    """Return verified H.264 encoders (GPU hardware encoders + libx264)."""
+    return list(detect_encoder_profile(force_refresh=force_refresh)["available"])
 
 
 def resolve_video_encoder(preferred: str = "auto") -> str:
     """Resolve preferred encoder ('auto', 'libx264', 'h264_nvenc', 'h264_qsv', 'h264_amf')."""
     pref = (preferred or "auto").strip().lower()
-    available = detect_available_encoders()
-    if pref != "auto" and pref in available:
+    profile = detect_encoder_profile()
+    if pref != "auto" and pref in profile["available"]:
         return pref
     if pref == "auto":
-        for hw in ("h264_nvenc", "h264_qsv", "h264_amf"):
-            if hw in available:
-                return hw
+        return str(profile["selected"])
     return "libx264"
 
 
@@ -227,16 +476,27 @@ def build_video_encode_args(
     """Build quality-balanced FFmpeg H.264 encode flags with CapCut-safe yuv420p pixel format."""
     enc = (encoder or "libx264").lower()
     q = int(crf)
-    args: list[str] = []
-    if enc == "h264_nvenc":
-        args = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(q), "-b:v", "0", "-pix_fmt", "yuv420p"]
-    elif enc == "h264_qsv":
-        args = ["-c:v", "h264_qsv", "-global_quality", str(q), "-pix_fmt", "yuv420p"]
-    elif enc == "h264_amf":
-        args = ["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", str(q), "-qp_p", str(q), "-pix_fmt", "yuv420p"]
-    else:
-        args = ["-c:v", "libx264", "-preset", str(preset), "-crf", str(q), "-pix_fmt", "yuv420p"]
+    p = str(preset or "fast").lower()
 
+    if enc == "h264_nvenc":
+        nv_preset = "p2" if p in ("ultrafast", "veryfast") else "p4"
+        return ["-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", str(q), "-b:v", "0", "-pix_fmt", "yuv420p"]
+    if enc == "h264_amf":
+        amf_q = "speed" if p in ("ultrafast", "veryfast") else "balanced"
+        return [
+            "-c:v", "h264_amf",
+            "-usage", "transcoding",
+            "-quality", amf_q,
+            "-rc", "cqp",
+            "-qp_i", str(q),
+            "-qp_p", str(q),
+            "-pix_fmt", "yuv420p",
+        ]
+    if enc == "h264_qsv":
+        qsv_p = "veryfast" if p in ("ultrafast", "veryfast") else ("faster" if p == "fast" else "medium")
+        return ["-c:v", "h264_qsv", "-preset", qsv_p, "-global_quality", str(q), "-pix_fmt", "yuv420p"]
+
+    args = ["-c:v", "libx264", "-preset", p, "-crf", str(q), "-pix_fmt", "yuv420p"]
     if threads_per_worker > 0:
         args.extend(["-threads", str(int(threads_per_worker))])
     return args
@@ -324,30 +584,126 @@ def _wait_if_paused(pause_event: threading.Event | None, stop_event: threading.E
     return not (stop_event and stop_event.is_set())
 
 
-def _run_ffmpeg(cmd: list[str], stop_event: threading.Event | None = None) -> None:
+def _parse_ffmpeg_progress_line(line: str, expected_duration_sec: float) -> int | None:
+    if "=" not in line or expected_duration_sec <= 0:
+        return None
+    k, _, v = line.strip().partition("=")
+    sec: float | None = None
+    if k in ("out_time_us", "out_time_ms"):
+        try:
+            sec = max(0.0, float(v) / 1_000_000.0)
+        except ValueError:
+            return None
+    elif k == "out_time":
+        m = _OUT_TIME_RE.match(v.strip())
+        if m:
+            sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    elif k == "progress" and v.strip() == "end":
+        return 98
+    if sec is None:
+        return None
+    return min(98, max(5, int((sec / expected_duration_sec) * 95)))
+
+
+def _run_ffmpeg(
+    cmd: list[str],
+    stop_event: threading.Event | None = None,
+    expected_duration_sec: float | None = None,
+    progress_cb=None,
+) -> None:
+    """Execute ffmpeg without pipe deadlocks (draining pipes continuously) and optional live progress."""
+    full_cmd = list(cmd)
+    if full_cmd:
+        insert_idx = 1
+        if "-nostdin" not in full_cmd:
+            full_cmd.insert(insert_idx, "-nostdin")
+            insert_idx += 1
+        if "-hide_banner" not in full_cmd:
+            full_cmd.insert(insert_idx, "-hide_banner")
+            insert_idx += 1
+        if "-loglevel" not in full_cmd:
+            full_cmd[insert_idx:insert_idx] = ["-loglevel", "error"]
+            insert_idx += 2
+
+    track_progress = progress_cb is not None and expected_duration_sec is not None and expected_duration_sec > 0
+    if track_progress:
+        pos = 1
+        if "-loglevel" in full_cmd:
+            pos = full_cmd.index("-loglevel") + 2
+        full_cmd[pos:pos] = ["-progress", "pipe:1", "-stats_period", "0.25"]
+
     proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
+        full_cmd,
+        stdout=subprocess.PIPE if track_progress else subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
         creationflags=_SUBPROCESS_FLAGS,
     )
-    while proc.poll() is None:
-        if stop_event and stop_event.is_set():
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise InterruptedError("Proses dihentikan.")
-        time.sleep(0.10)
 
-    stdout_txt, stderr_txt = proc.communicate()
+    err_lines: deque[str] = deque(maxlen=80)
+    threads: list[threading.Thread] = []
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        try:
+            for line in proc.stderr:
+                s = line.rstrip()
+                if s:
+                    err_lines.append(s)
+        except Exception:
+            pass
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_err.start()
+    threads.append(t_err)
+
+    if track_progress and proc.stdout is not None:
+        last_pct = -1
+
+        def _read_progress():
+            nonlocal last_pct
+            try:
+                for line in proc.stdout:
+                    pct = _parse_ffmpeg_progress_line(line, float(expected_duration_sec))
+                    if pct is not None and pct > last_pct:
+                        last_pct = pct
+                        progress_cb(pct)
+            except Exception:
+                pass
+
+        t_out = threading.Thread(target=_read_progress, daemon=True)
+        t_out.start()
+        threads.append(t_out)
+
+    try:
+        while proc.poll() is None:
+            if stop_event and stop_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                raise InterruptedError("Proses dihentikan.")
+            time.sleep(0.08)
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+        for t in threads:
+            t.join(timeout=2.0)
+
     if proc.returncode != 0:
-        err = (stderr_txt or stdout_txt or "").strip()
-        tail = err[-400:] if len(err) > 400 else err
+        tail = "\n".join(err_lines)[-450:] if err_lines else ""
         raise RuntimeError(f"ffmpeg gagal (kode {proc.returncode}): {tail}")
 
 
@@ -389,10 +745,11 @@ def cut_segment(
     if not _wait_if_paused(pause_event, stop_event):
         raise InterruptedError("Proses dihentikan.")
 
+    if progress_cb:
+        progress_cb(3)
+
     if segment.cut_mode == "full":
         dur = e_sec - s_sec
-        if progress_cb:
-            progress_cb(15)
         if fast_copy_full:
             cmd = [
                 ffmpeg, "-y",
@@ -404,7 +761,7 @@ def cut_segment(
                 "-avoid_negative_ts", "make_zero",
                 str(out_mp4),
             ]
-            _run_ffmpeg(cmd, stop_event=stop_event)
+            _run_ffmpeg(cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
         else:
             enc_args = build_video_encode_args(active_encoder, crf=crf, preset=preset)
             cmd = [
@@ -419,7 +776,7 @@ def cut_segment(
                 str(out_mp4),
             ]
             try:
-                _run_ffmpeg(cmd, stop_event=stop_event)
+                _run_ffmpeg(cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
             except RuntimeError:
                 if active_encoder != "libx264":
                     fb_args = build_video_encode_args("libx264", crf=crf, preset=preset)
@@ -434,7 +791,7 @@ def cut_segment(
                         "-avoid_negative_ts", "make_zero",
                         str(out_mp4),
                     ]
-                    _run_ffmpeg(fb_cmd, stop_event=stop_event)
+                    _run_ffmpeg(fb_cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
                 else:
                     raise
 
@@ -454,10 +811,10 @@ def cut_segment(
         shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    max_workers = int(workers) if workers and int(workers) > 0 else get_recommended_workers()
+    max_workers = int(workers) if workers and int(workers) > 0 else get_recommended_workers(active_encoder)
     max_workers = max(1, min(max_workers, len(chunks)))
     cpus = os.cpu_count() or 4
-    threads_per_worker = max(2, cpus // max_workers) if max_workers > 1 else 0
+    threads_per_worker = max(2, cpus // max_workers) if (max_workers > 1 and active_encoder == "libx264") else 0
     audio_flags = ["-an"] if mute_310_audio else ["-c:a", "aac"]
 
     def _encode_chunk(idx: int, c_start: float, c_dur: float) -> tuple[int, Path | None]:
@@ -481,8 +838,9 @@ def cut_segment(
             _run_ffmpeg(cmd, stop_event=stop_event)
         except RuntimeError:
             if active_encoder != "libx264":
+                fb_threads = max(2, cpus // max_workers) if max_workers > 1 else 0
                 fb_args = build_video_encode_args(
-                    "libx264", crf=crf, preset=preset, threads_per_worker=threads_per_worker
+                    "libx264", crf=crf, preset=preset, threads_per_worker=fb_threads
                 )
                 fb_cmd = [
                     ffmpeg, "-y",
@@ -513,7 +871,7 @@ def cut_segment(
                     chunk_map[c_idx] = c_path
                 done_count += 1
                 if progress_cb:
-                    progress_cb(int((done_count / total_chunks) * 90))
+                    progress_cb(5 + int((done_count / total_chunks) * 87))
         else:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = [
@@ -526,11 +884,14 @@ def cut_segment(
                         chunk_map[c_idx] = c_path
                     done_count += 1
                     if progress_cb:
-                        progress_cb(int((done_count / total_chunks) * 90))
+                        progress_cb(5 + int((done_count / total_chunks) * 87))
 
         chunk_paths = [chunk_map[i] for i in sorted(chunk_map)]
         if not chunk_paths:
             raise RuntimeError(f"Tidak ada chunk yang berhasil dibuat untuk {segment.file_stem}.")
+
+        if progress_cb:
+            progress_cb(95)
 
         if len(chunk_paths) == 1:
             _run_ffmpeg([
@@ -700,12 +1061,13 @@ def main(argv: list[str] | None = None) -> int:
 
     video_dur = probe_video_duration(video_path)
     validation = validate_segments(segments, video_duration_sec=video_dur, take_sec=args.take, skip_sec=args.skip)
-    eff_workers = args.workers if args.workers > 0 else get_recommended_workers()
+    profile = detect_encoder_profile()
     eff_encoder = resolve_video_encoder(args.encoder)
+    eff_workers = args.workers if args.workers > 0 else get_recommended_workers(eff_encoder)
     print(f"[VIDEO]  {video_path}")
     if video_dur is not None:
         print(f"[DURASI] {format_seconds(video_dur)} ({video_dur:.1f}s)")
-    print(f"[ENGINE] Encoder: {eff_encoder} | Workers paralel: {eff_workers}")
+    print(f"[ENGINE] Encoder: {eff_encoder} ({profile['reason']}) | Workers paralel: {eff_workers}")
     print(f"[VALIDASI] {validation.summary}")
 
     if not validation.is_valid:
@@ -793,9 +1155,8 @@ def main(argv: list[str] | None = None) -> int:
         video_path=str(video_path),
         take_sec=args.take,
         skip_sec=args.skip,
-        probe_video=True,
     )
-    print(f"\n[SELESAI] Ringkasan CapCut diperbarui: {summary_path}")
+    print(f"[CAPCUT] Ringkasan timeline disimpan ke: {summary_path}")
     return 0
 
 

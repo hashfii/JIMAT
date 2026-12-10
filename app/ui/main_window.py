@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
-    QPushButton,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -39,32 +38,28 @@ from core.capcut_packager import write_capcut_summary
 from core.timestamp_engine import (
     TimestampSegment,
     ValidationResult,
-    clean_narration,
     format_seconds,
     load_manifest,
     save_manifest,
 )
 from core.video_cutter import probe_video_duration
+from ui.motion import (
+    PALETTE,
+    AnimatedButton,
+    AnimatedStageBar,
+    build_app_stylesheet,
+    fade_in_widget,
+)
 from ui.widgets.capcut_tab import CapCutTab
 from ui.widgets.timestamp_tab import TimestampTab
 from ui.widgets.video_tab import VideoTab
-from ui.widgets.voice_tab import (
-    EditDialog,
-    GenerationWorker,
-    Part,
-    PartCard,
-    VoiceTab,
-    parse_plain_script,
-    parse_timestamp_sections,
-    split_by_word_limit,
-    split_sentences,
-)
+from ui.widgets.voice_tab import Part, VoiceTab
 
 
 class SkinBackground(QWidget):
-    """Non-interactive decorative artwork layer behind the entire app page."""
+    """Non-interactive studio watermark layer behind the workspace."""
 
-    def __init__(self, pixmap=None, opacity=0.22, parent=None):
+    def __init__(self, pixmap=None, opacity=0.10, parent=None):
         super().__init__(parent)
         self.pixmap = pixmap or QPixmap()
         self.opacity = float(opacity)
@@ -93,8 +88,8 @@ class SkinBackground(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JIMAT STUDIO — Alur Produksi Recap Video & VO")
-        self.resize(1320, 900)
+        self.setWindowTitle("JIMAT STUDIO V4.4 | Alur Produksi Recap Video & VO")
+        self.resize(1340, 910)
 
         self.shared_assets_dir = get_shared_assets_dir()
         self.script_path = ""
@@ -111,13 +106,13 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self):
         central = QWidget()
-        central.setStyleSheet("background:#101317;")
+        central.setStyleSheet(f"background:{PALETTE['bg']};")
         self.setCentralWidget(central)
 
         skin_path = APP_ROOT / "resources" / "jimat_hand_seal.png"
         self.skin_background = SkinBackground(
             QPixmap(str(skin_path)) if skin_path.exists() else QPixmap(),
-            opacity=0.20,
+            opacity=0.10,
             parent=central,
         )
         self.skin_background.setGeometry(central.rect())
@@ -125,157 +120,111 @@ class MainWindow(QMainWindow):
         central.installEventFilter(self)
 
         root = QVBoxLayout(central)
-        root.setContentsMargins(14, 12, 14, 12)
+        root.setContentsMargins(16, 12, 16, 14)
         root.setSpacing(10)
 
-        # Header
-        header = QVBoxLayout()
-        header.setSpacing(2)
-        title = QLabel("JIMAT STUDIO — V4 TERPADU")
+        # Compact Editorial Studio Header
+        header_row = QHBoxLayout()
+        header_row.setSpacing(10)
+        title_box = QVBoxLayout()
+        title_box.setSpacing(1)
+        title = QLabel("JIMAT STUDIO")
         title.setObjectName("AppTitle")
-        title.setAlignment(Qt.AlignCenter)
-        sub = QLabel("01_INPUT → JIMAT TIMESTAMP (VALIDASI) → JIMAT 310 & JIMAT BUNSHIN → 02_OUTPUT_CAPCUT")
+        sub = QLabel("Alur Terpadu v4.4: Input Media, Validasi Timestamp, Pemotongan Dual-Mode, Voice Over, dan Paket CapCut")
         sub.setObjectName("Subtitle")
-        sub.setAlignment(Qt.AlignCenter)
-        header.addWidget(title)
-        header.addWidget(sub)
-        root.addLayout(header)
+        title_box.addWidget(title)
+        title_box.addWidget(sub)
+        header_row.addLayout(title_box, 1)
 
-        # Assets & Project Bar
+        refresh_btn = AnimatedButton("Refresh", icon_name="refresh", variant="ghost")
+        refresh_btn.setToolTip("Pindai ulang folder 01_INPUT")
+        refresh_btn.clicked.connect(lambda: self.refresh_assets(auto_load=True))
+        header_row.addWidget(refresh_btn)
+
+        pick_script_btn = AnimatedButton("Pilih Skrip", icon_name="open", variant="secondary")
+        pick_script_btn.clicked.connect(self.choose_script)
+        header_row.addWidget(pick_script_btn)
+
+        save_proj_btn = AnimatedButton("Simpan Project", icon_name="save", variant="secondary")
+        save_proj_btn.clicked.connect(lambda: self.save_project(silent=False))
+        header_row.addWidget(save_proj_btn)
+
+        load_proj_btn = AnimatedButton("Buka Project", icon_name="folder", variant="ghost")
+        load_proj_btn.clicked.connect(self.load_project)
+        header_row.addWidget(load_proj_btn)
+
+        out_btn = AnimatedButton("Output CapCut", icon_name="export", variant="ghost")
+        out_btn.clicked.connect(self.choose_output_root)
+        header_row.addWidget(out_btn)
+        root.addLayout(header_row)
+
+        # Input Media Selection Strip
         assets_bar = QFrame()
         assets_bar.setObjectName("Panel")
         abl = QVBoxLayout(assets_bar)
-        abl.setSpacing(6)
+        abl.setContentsMargins(12, 9, 12, 9)
+        abl.setSpacing(5)
 
         row1 = QHBoxLayout()
-        row1.addWidget(QLabel("🎬 Video:"))
+        row1.setSpacing(10)
+        v_lbl = QLabel("Video Film:")
+        v_lbl.setStyleSheet(f"color:{PALETTE['text_muted']}; font-weight:600;")
+        row1.addWidget(v_lbl)
         self.video_combo = QComboBox()
-        self.video_combo.setMinimumWidth(200)
+        self.video_combo.setMinimumWidth(220)
         self.video_combo.currentIndexChanged.connect(self._on_video_selected)
-        row1.addWidget(self.video_combo)
+        row1.addWidget(self.video_combo, 1)
 
-        row1.addWidget(QLabel("📄 Skrip:"))
+        s_lbl = QLabel("Naskah Skrip:")
+        s_lbl.setStyleSheet(f"color:{PALETTE['text_muted']}; font-weight:600;")
+        row1.addWidget(s_lbl)
         self.script_combo = QComboBox()
-        self.script_combo.setMinimumWidth(280)
+        self.script_combo.setMinimumWidth(300)
         self.script_combo.currentIndexChanged.connect(self._on_script_selected)
-        row1.addWidget(self.script_combo, 1)
-
-        refresh_btn = QPushButton("🔄 Refresh Input")
-        refresh_btn.clicked.connect(lambda: self.refresh_assets(auto_load=True))
-        row1.addWidget(refresh_btn)
-
-        pick_script_btn = QPushButton("📂 Pilih Skrip")
-        pick_script_btn.clicked.connect(self.choose_script)
-        row1.addWidget(pick_script_btn)
-
-        save_proj_btn = QPushButton("💾 Save Project")
-        save_proj_btn.clicked.connect(lambda: self.save_project(silent=False))
-        row1.addWidget(save_proj_btn)
-
-        load_proj_btn = QPushButton("📂 Load Project")
-        load_proj_btn.clicked.connect(self.load_project)
-        row1.addWidget(load_proj_btn)
+        row1.addWidget(self.script_combo, 2)
         abl.addLayout(row1)
 
-        row2 = QHBoxLayout()
         self.assets_info_label = QLabel("")
-        self.assets_info_label.setStyleSheet("color:#8f9aa6;")
-        row2.addWidget(self.assets_info_label, 1)
-        out_btn = QPushButton("📁 Folder Output CapCut")
-        out_btn.clicked.connect(self.choose_output_root)
-        row2.addWidget(out_btn)
-        abl.addLayout(row2)
+        self.assets_info_label.setStyleSheet(f"color:{PALETTE['text_dim']}; font-size:11px;")
+        abl.addWidget(self.assets_info_label)
         root.addWidget(assets_bar)
 
-        # Pipeline Stepper Bar
-        stepper = QHBoxLayout()
-        stepper.setSpacing(8)
-        self.step_btns: list[QPushButton] = []
-        step_titles = [
-            "1. JIMAT TIMESTAMP",
-            "2. JIMAT 310 (VIDEO)",
-            "3. JIMAT BUNSHIN (VO)",
-            "4. OUTPUT CAPCUT",
-        ]
-        for idx, st_title in enumerate(step_titles):
-            btn = QPushButton(st_title)
-            btn.setObjectName("StepBtn")
-            btn.clicked.connect(lambda _=False, i=idx: self.tabs.setCurrentIndex(i))
-            stepper.addWidget(btn, 1)
-            self.step_btns.append(btn)
-        root.addLayout(stepper)
+        # Single Unified Animated Pipeline Stage Bar
+        self.stage_bar = AnimatedStageBar([
+            ("01", "Timestamp & Validasi"),
+            ("02", "Potong Video (310)"),
+            ("03", "Voice Over (Bunshin)"),
+            ("04", "Output CapCut"),
+        ])
+        self.stage_bar.stage_clicked.connect(self._switch_tab)
+        root.addWidget(self.stage_bar)
 
-        # 4-Tab Workspace
+        # 4-Tab Workspace (native QTabBar hidden so stage_bar owns navigation without duplicate tabs)
         self.tabs = QTabWidget()
+        self.tabs.tabBar().hide()
         self.timestamp_tab = TimestampTab()
         self.video_tab = VideoTab()
         self.voice_tab = VoiceTab()
         self.capcut_tab = CapCutTab()
 
-        self.tabs.addTab(self.timestamp_tab, "1. JIMAT TIMESTAMP")
-        self.tabs.addTab(self.video_tab, "2. JIMAT 310 (Potong Video)")
-        self.tabs.addTab(self.voice_tab, "3. JIMAT BUNSHIN (Voice Over)")
-        self.tabs.addTab(self.capcut_tab, "4. OUTPUT CAPCUT")
+        self.tabs.addTab(self.timestamp_tab, "01 Timestamp")
+        self.tabs.addTab(self.video_tab, "02 Potong Video")
+        self.tabs.addTab(self.voice_tab, "03 Voice Over")
+        self.tabs.addTab(self.capcut_tab, "04 Output CapCut")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, 1)
 
-        self.setStyleSheet("""
-            QMainWindow { background: #101317; }
-            QAbstractScrollArea, QScrollArea { background: transparent; border: none; }
-            QWidget#PartScroll, QWidget#PartCards { background: #101317; }
-            QWidget { color: #e9eef3; font-size: 13px; }
-            QFrame#Panel, QFrame#PartCard {
-                background: rgba(23,28,34,235);
-                border: 1px solid #2a333d;
-                border-radius: 10px;
-            }
-            QFrame#PartCard { border-left: 4px solid #4b82d8; }
-            QLabel#AppTitle { font-size: 28px; font-weight: 900; letter-spacing: 1px; }
-            QLabel#Subtitle { color: #8f9aa6; font-size: 11px; }
-            QLabel#PartTitle { font-size: 17px; font-weight: 800; }
-            QLabel#Timestamp, QLabel#FileLabel { color: #8f9aa6; }
-            QLabel#Preview { color: #d5dce3; }
-            QLabel#Status { font-weight: 800; }
-            QLabel#Overview { font-size: 16px; font-weight: 800; }
-            QPushButton {
-                background: #242c35; border: 1px solid #35414d;
-                border-radius: 8px; padding: 7px 11px;
-            }
-            QPushButton:hover { background: #303b47; }
-            QPushButton:disabled { color: #67727e; background: #1a2027; border-color: #252d36; }
-            QPushButton#StepBtn { font-weight: 700; padding: 8px; }
-            QTabWidget::pane {
-                border: 1px solid #2a333d;
-                border-radius: 10px;
-                background: rgba(16,19,23,215);
-            }
-            QTabBar::tab {
-                background: #1b2129; color: #9aa6b2;
-                border: 1px solid #2a333d; border-bottom: none;
-                border-top-left-radius: 8px; border-top-right-radius: 8px;
-                padding: 8px 16px; margin-right: 4px; font-weight: 700;
-            }
-            QTabBar::tab:selected { background: #26313d; color: #ffffff; border-color: #4b82d8; }
-            QTableWidget {
-                background: #0f1318; border: 1px solid #2a333d;
-                gridline-color: #222a33; border-radius: 6px;
-            }
-            QHeaderView::section {
-                background: #1a2028; color: #cfd8e3;
-                border: 1px solid #2a333d; padding: 6px; font-weight: 700;
-            }
-            QProgressBar {
-                background: #0d1014; border: 1px solid #303944;
-                border-radius: 7px; height: 16px; text-align: center;
-            }
-            QProgressBar::chunk { background: #4b82d8; border-radius: 6px; }
-            QTextEdit, QLineEdit, QSpinBox, QComboBox {
-                background: #0f1318; border: 1px solid #303944;
-                border-radius: 8px; padding: 6px;
-            }
-            QListWidget {
-                background: #0f1318; border: 1px solid #2a333d; border-radius: 6px;
-            }
-        """)
+        self.setStyleSheet(build_app_stylesheet())
+
+    def _switch_tab(self, idx: int):
+        if 0 <= idx < self.tabs.count():
+            self.tabs.setCurrentIndex(idx)
+
+    def _on_tab_changed(self, idx: int):
+        self.stage_bar.set_current_index(idx, animate=True)
+        cur = self.tabs.widget(idx)
+        if cur is not None:
+            fade_in_widget(cur, duration_ms=140)
 
     def eventFilter(self, obj, event):
         if obj is self.centralWidget() and event.type() == QEvent.Type.Resize:
@@ -283,14 +232,18 @@ class MainWindow(QMainWindow):
             self.skin_background.lower()
         return super().eventFilter(obj, event)
 
+    def closeEvent(self, event):
+        self.video_tab.shutdown_background_tasks()
+        super().closeEvent(event)
+
     def _connect_signals(self):
         self.timestamp_tab.segments_changed.connect(self._on_segments_changed)
-        self.timestamp_tab.proceed_to_jimat310_requested.connect(lambda: self.tabs.setCurrentIndex(1))
+        self.timestamp_tab.proceed_to_jimat310_requested.connect(lambda: self._switch_tab(1))
         self.timestamp_tab.save_manifest_requested.connect(self.save_validated_manifest)
         self.timestamp_tab.script_text_changed.connect(self._on_script_text_edited)
         self.timestamp_tab.file_dropped.connect(self._on_file_dropped)
 
-        self.video_tab.back_to_timestamp_requested.connect(lambda: self.tabs.setCurrentIndex(0))
+        self.video_tab.back_to_timestamp_requested.connect(lambda: self._switch_tab(0))
         self.video_tab.videos_updated.connect(self._on_outputs_updated)
         self.video_tab.cutting_params_changed.connect(self._on_cutting_params_changed)
 
@@ -316,7 +269,6 @@ class MainWindow(QMainWindow):
         scripts = list_script_files(self.shared_assets_dir)
         audio_refs = list_audio_reference_files(self.shared_assets_dir)
 
-        # Videos
         self.video_combo.blockSignals(True)
         self.video_combo.clear()
         for v in videos:
@@ -332,11 +284,9 @@ class MainWindow(QMainWindow):
         elif self.video_path:
             self._set_video_path(self.video_path)
 
-        # Reference WAV auto-detect if unset
         if not self.voice_tab.reference_path and audio_refs:
             self.voice_tab.set_reference(str(audio_refs[0]))
 
-        # Scripts
         self.script_combo.blockSignals(True)
         self.script_combo.clear()
         for s in scripts:
@@ -440,7 +390,7 @@ class MainWindow(QMainWindow):
             content, fmt = load_script_with_format(path)
         except Exception as exc:
             if not silent:
-                QMessageBox.warning(self, "Gagal membaca skrip", f"Tidak bisa membaca {path}:\n{exc}")
+                QMessageBox.warning(self, "Gagal Membaca Skrip", f"Tidak bisa membaca {path}:\n{exc}")
             return
         self.script_path = str(Path(path))
         self.timestamp_tab.set_script_text(content, auto_extract=True, source_format=fmt)
@@ -461,7 +411,7 @@ class MainWindow(QMainWindow):
         dur_txt = f" ({format_seconds(self.video_duration_sec)})" if self.video_duration_sec else ""
         scr_name = os.path.basename(self.script_path) if self.script_path else "Belum dipilih"
         self.assets_info_label.setText(
-            f"Input: {self.shared_assets_dir}  •  Video: {vid_name}{dur_txt}  •  Skrip: {scr_name}  •  Output: {self.capcut_project_dir}"
+            f"Input: {self.shared_assets_dir}  |  Video: {vid_name}{dur_txt}  |  Skrip: {scr_name}  |  Output: {self.capcut_project_dir}"
         )
 
     def _on_script_text_edited(self, text: str):
@@ -516,18 +466,28 @@ class MainWindow(QMainWindow):
 
     def _update_stepper(self):
         enabled_segs = [s for s in self.segments if s.enabled]
+        vid_total = len(enabled_segs)
         vid_done = sum(1 for s in enabled_segs if s.status == "SELESAI")
         vo_total = len(self.voice_tab.parts)
         vo_done = sum(1 for p in self.voice_tab.parts if p.status == "SELESAI")
 
         if self.validation.is_valid and enabled_segs:
-            self.step_btns[0].setText(f"1. TIMESTAMP ✓ ({len(enabled_segs)})")
+            self.stage_bar.set_stage_meta(0, f"Valid · {vid_total} segmen", PALETTE["success"])
+        elif self.segments:
+            self.stage_bar.set_stage_meta(0, f"Perlu perbaikan ({len(self.validation.errors)} error)", PALETTE["danger"])
         else:
-            self.step_btns[0].setText("1. TIMESTAMP ⚠")
+            self.stage_bar.set_stage_meta(0, "Menunggu skrip", PALETTE["text_dim"])
 
-        self.step_btns[1].setText(f"2. JIMAT 310 ({vid_done}/{len(enabled_segs)})")
-        self.step_btns[2].setText(f"3. JIMAT BUNSHIN ({vo_done}/{vo_total})")
-        self.step_btns[3].setText("4. OUTPUT CAPCUT")
+        vid_col = PALETTE["success"] if (vid_total and vid_done == vid_total) else (PALETTE["accent"] if vid_done else PALETTE["text_dim"])
+        self.stage_bar.set_stage_meta(1, f"{vid_done}/{vid_total} klip selesai", vid_col)
+
+        vo_col = PALETTE["success"] if (vo_total and vo_done == vo_total) else (PALETTE["accent"] if vo_done else PALETTE["text_dim"])
+        self.stage_bar.set_stage_meta(2, f"{vo_done}/{vo_total} part selesai", vo_col)
+
+        ready_all = (vid_total > 0 and vid_done == vid_total) and (vo_total > 0 and vo_done == vo_total)
+        cap_txt = "Semua siap disusun" if ready_all else "Siap dipantau"
+        cap_col = PALETTE["success"] if ready_all else PALETTE["text_muted"]
+        self.stage_bar.set_stage_meta(3, cap_txt, cap_col)
 
     def save_validated_manifest(self):
         json_path, txt_path = save_manifest(

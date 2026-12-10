@@ -195,6 +195,17 @@ Jika ingin menjalankan ekstraksi timestamp atau pemotongan video tanpa membuka G
 
 ## 7. Update Logs
 
+### v4.4 (2026-12-10)
+- **Perbaikan Total Deadlock Pemotongan Video (`video_cutter.py`)**:
+  - Memperbaiki hang/stuck pada `_run_ffmpeg` akibat pipe buffer 4 KB penuh dengan menambahkan reader thread berkelanjutan pada `stderr`/`stdout`, `-nostdin`, serta pembacaan progress FFmpeg real-time (`-progress pipe:1`) agar persentase klip `UTUH` dan total progress bar selalu bergerak.
+- **Auto-Deteksi Encoder GPU / iGPU / CPU (`video_cutter.py` & `video_tab.py`)**:
+  - Mengenali otomatis GPU dedicated maupun integrated graphics: **NVIDIA** (`h264_nvenc`), **AMD Radeon** (`h264_amf`, perbaikan probe resolusi 720p sehingga RX/Radeon tidak gagal `error 5` dan otomatis aktif dengan `-usage transcoding`), **Intel Arc/Spark & iGPU QSV** (`h264_qsv`), serta **benchmark throughput otomatis**: jika hanya terpasang iGPU lemah, otomatis fallback ke **CPU (`libx264`)**.
+- **Percepatan Voice Cloning VoxCPM2 di CPU (`voxcpm_engine.py` & `voice_tab.py`)**:
+  - Menambahkan auto-benchmark `float32` vs `bfloat16` di CPU (mengalihkan otomatis ke `float32` saat CPU tidak mendukung instruksi `bfloat16` cepat, menghindari perlambatan ekstrem di Ryzen Zen 2/Core standar).
+  - Memperbaiki *prompt cache* agar memanggil `tts_model.build_prompt_cache` & `generate_with_prompt_cache` dengan benar (reference WAV hanya di-encode sekali per sesi), menonaktifkan warmup `torch.compile` di CPU, menyesuaikan default `Steps` (`20` di CUDA GPU / `10` di CPU), serta menampilkan status engine & progress VO secara akurat.
+- **Perombakan Tampilan & Animasi Studio (`ui/motion.py` + seluruh Tab UI)**:
+  - Mengganti tampilan generik menjadi desain workstation **Warm Obsidian** yang bersih tanpa ikon emoji berlebihan, dilengkapi **`AnimatedButton`** (animasi hover 60fps, efek tekan skala, dan ripple klik), **`AnimatedStageBar`** dengan indikator aktif bergeser halus, **`AnimatedProgressBar`** beranimasi, transisi antar-tab, serta font monospace tabular untuk timestamp & durasi.
+
 ### v4.3 (2026-12-10)
 - **Installer 1-Klik untuk Pemula (`Setup.bat`)**:
   - Menambahkan **`Setup.bat`** di folder root sehingga pengguna awam cukup klik 2× untuk memasang **Python 3.12 (64-bit)**, **FFmpeg & FFprobe (Latest Stable)**, virtual environment `app\.venv`, **PyTorch** *(deteksi otomatis GPU NVIDIA CUDA `cu132`/`cu130`/`cu128` dengan fallback otomatis ke CPU)*, dan seluruh library Python, lalu verifikasi akhir + opsi langsung membuka aplikasi.

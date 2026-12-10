@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
-    QPushButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -39,6 +38,7 @@ from core.timestamp_engine import (
     parse_manifest_txt,
     validate_segments,
 )
+from ui.motion import PALETTE, AnimatedButton, monospace_font
 
 
 class ClaudeImportDialog(QDialog):
@@ -48,25 +48,24 @@ class ClaudeImportDialog(QDialog):
         super().__init__(parent)
         self.default_dir = default_dir
         self.detected_format = ""
-        self.setWindowTitle("Import / Paste Timestamp (Claude / GPT / Semua Format)")
+        self.setWindowTitle("Import / Paste Timestamp (Claude, ChatGPT, Gemini, Semua Format)")
         self.resize(800, 540)
 
         layout = QVBoxLayout(self)
         hint = QLabel(
-            "Paste hasil timestamp dari AI (Claude / ChatGPT / Gemini) atau muat dari file apa saja.\n"
-            "Mendukung: Teks bebas, blok ```json```/```csv```/```srt```, JSON/JSONL, YAML, Key-Value (Start:/End:),\n"
-            "Tabel Markdown/CSV/Excel, Subtitle (.srt/.vtt/.ass/.sbv/.lrc), Word (.docx/.doc/.rtf), PDF, HTML, Chapter List."
+            "Paste hasil timestamp dari AI atau muat file apa saja (.docx, .doc, .odt, .xlsx, .csv, .pdf, "
+            ".srt, .vtt, .ass, .lrc, .json, .yaml, .html, .xml, .txt, .md)."
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#9aa6b2;")
+        hint.setStyleSheet(f"color:{PALETTE['text_muted']};")
         layout.addWidget(hint)
 
         top = QHBoxLayout()
-        load_btn = QPushButton("📂 Muat dari File (Semua Format)")
+        load_btn = AnimatedButton("Muat dari File", icon_name="open", variant="secondary")
         load_btn.clicked.connect(self._load_file)
         top.addWidget(load_btn)
         self.file_badge = QLabel("")
-        self.file_badge.setStyleSheet("color:#8f9aa6;")
+        self.file_badge.setStyleSheet(f"color:{PALETTE['text_muted']};")
         top.addWidget(self.file_badge)
         top.addStretch()
         layout.addLayout(top)
@@ -115,10 +114,11 @@ class BulkTimestampEditDialog(QDialog):
             "Tips: Baris diawali # diabaikan. Klik Simpan untuk mem-parse dan memvalidasi ulang."
         )
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#9aa6b2;")
+        hint.setStyleSheet(f"color:{PALETTE['text_muted']};")
         layout.addWidget(hint)
 
         self.editor = QTextEdit()
+        self.editor.setFont(monospace_font(10))
         self.editor.setPlainText(initial_text)
         layout.addWidget(self.editor, 1)
 
@@ -129,7 +129,7 @@ class BulkTimestampEditDialog(QDialog):
 
 
 class TimestampTab(QWidget):
-    """Tab 1: JIMAT TIMESTAMP — Universal Extraction, Validation, and Repair."""
+    """Tab 1: JIMAT TIMESTAMP - Universal Extraction, Validation, and Repair."""
 
     segments_changed = Signal(object, object)  # list[TimestampSegment], ValidationResult
     proceed_to_jimat310_requested = Signal()
@@ -161,12 +161,15 @@ class TimestampTab(QWidget):
         toolbar = QFrame()
         toolbar.setObjectName("Panel")
         tl = QVBoxLayout(toolbar)
+        tl.setContentsMargins(12, 10, 12, 10)
         row1 = QHBoxLayout()
-        self.extract_btn = QPushButton("⚡ Ekstrak Otomatis")
+        row1.setSpacing(6)
+
+        self.extract_btn = AnimatedButton("Ekstrak Otomatis", icon_name="extract", variant="secondary")
         self.extract_btn.clicked.connect(self.extract_from_current_script)
         row1.addWidget(self.extract_btn)
 
-        self.import_btn = QPushButton("📋 Import / Paste AI")
+        self.import_btn = AnimatedButton("Import / Paste AI", icon_name="import", variant="secondary")
         self.import_btn.clicked.connect(self.import_claude_gpt)
         row1.addWidget(self.import_btn)
 
@@ -176,50 +179,53 @@ class TimestampTab(QWidget):
         row1.addWidget(self.include_gaps_chk)
         row1.addStretch()
 
-        self.undo_btn = QPushButton("↩ Undo")
+        self.undo_btn = AnimatedButton("Undo", icon_name="undo", variant="ghost")
         self.undo_btn.setEnabled(False)
         self.undo_btn.clicked.connect(self.undo_last)
         row1.addWidget(self.undo_btn)
 
-        self.autofix_btn = QPushButton("✨ Auto-Perbaiki")
+        self.autofix_btn = AnimatedButton("Auto-Perbaiki", icon_name="fix", variant="secondary")
         self.autofix_btn.clicked.connect(self.run_auto_fix)
         row1.addWidget(self.autofix_btn)
 
-        self.bulk_edit_btn = QPushButton("✏ Perbaiki Massal")
+        self.bulk_edit_btn = AnimatedButton("Perbaiki Massal", icon_name="edit", variant="ghost")
         self.bulk_edit_btn.clicked.connect(self.open_bulk_editor)
         row1.addWidget(self.bulk_edit_btn)
 
-        self.validate_btn = QPushButton("✅ Validasi")
+        self.validate_btn = AnimatedButton("Validasi", icon_name="check", variant="secondary")
         self.validate_btn.clicked.connect(self.revalidate)
         row1.addWidget(self.validate_btn)
 
-        self.export_btn = QPushButton("📤 Export")
+        self.export_btn = AnimatedButton("Export", icon_name="export", variant="ghost")
         self.export_btn.clicked.connect(self.export_timestamps)
         row1.addWidget(self.export_btn)
 
-        self.save_btn = QPushButton("💾 Simpan")
+        self.save_btn = AnimatedButton("Simpan", icon_name="save", variant="ghost")
         self.save_btn.clicked.connect(self.save_manifest_requested.emit)
         row1.addWidget(self.save_btn)
+
         tl.addLayout(row1)
         root.addWidget(toolbar)
 
-        # Validation Gate Banner ("Timestamp Valid?")
+        # Validation Gate Banner
         self.banner = QFrame()
         self.banner.setObjectName("ValidationBanner")
         bl = QVBoxLayout(self.banner)
+        bl.setContentsMargins(12, 10, 12, 10)
         bl.setSpacing(6)
         btop = QHBoxLayout()
-        self.banner_title = QLabel("⏳ MENUNGGU EKSTRAKSI TIMESTAMP")
-        self.banner_title.setStyleSheet("font-size:15px; font-weight:800;")
+        self.banner_title = QLabel("Menunggu ekstraksi timestamp")
+        self.banner_title.setStyleSheet("font-size:14px; font-weight:700;")
         btop.addWidget(self.banner_title, 1)
 
         self.format_badge = QLabel("Format: -")
         self.format_badge.setStyleSheet(
-            "background:#1e2630; border:1px solid #35414d; border-radius:6px; padding:4px 8px; color:#b8c4d0;"
+            f"background:{PALETTE['surface']}; border:1px solid {PALETTE['border']}; "
+            f"border-radius:6px; padding:4px 9px; color:{PALETTE['text_muted']};"
         )
         btop.addWidget(self.format_badge)
 
-        self.proceed_btn = QPushButton("➡ Lanjut ke JIMAT 310")
+        self.proceed_btn = AnimatedButton("Lanjut ke JIMAT 310", icon_name="arrow_right", variant="primary")
         self.proceed_btn.clicked.connect(self.proceed_to_jimat310_requested.emit)
         btop.addWidget(self.proceed_btn)
         bl.addLayout(btop)
@@ -237,20 +243,23 @@ class TimestampTab(QWidget):
         table_panel = QFrame()
         table_panel.setObjectName("Panel")
         tpl = QVBoxLayout(table_panel)
+        tpl.setContentsMargins(12, 10, 12, 10)
         t_head = QHBoxLayout()
-        t_head.addWidget(QLabel("📋 DAFTAR SEGMEN (Drag & drop file ke jendela ini, atau edit sel langsung)"))
+        t_lbl = QLabel("DAFTAR SEGMEN (Drag & drop file ke jendela ini, atau edit sel langsung)")
+        t_lbl.setStyleSheet("font-weight:700;")
+        t_head.addWidget(t_lbl)
         t_head.addStretch()
 
         self.filter_input = QLineEdit()
-        self.filter_input.setPlaceholderText("🔍 Cari Part / Timestamp / Catatan...")
+        self.filter_input.setPlaceholderText("Cari Part, Timestamp, atau Catatan...")
         self.filter_input.setMaximumWidth(260)
         self.filter_input.textChanged.connect(self._apply_filter)
         t_head.addWidget(self.filter_input)
 
-        add_btn = QPushButton("➕ Tambah")
+        add_btn = AnimatedButton("Tambah", icon_name="plus", variant="ghost", compact=True)
         add_btn.clicked.connect(self.add_row)
         t_head.addWidget(add_btn)
-        del_btn = QPushButton("🗑 Hapus")
+        del_btn = AnimatedButton("Hapus", icon_name="trash", variant="danger", compact=True)
         del_btn.clicked.connect(self.delete_selected_row)
         t_head.addWidget(del_btn)
         tpl.addLayout(t_head)
@@ -261,18 +270,21 @@ class TimestampTab(QWidget):
             "Durasi", "Mode", "Est. Klip", "Catatan Editor", "Status",
         ])
         self.table.verticalHeader().setVisible(False)
-        self.table.setAlternatingRowColors(False)
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setAlternatingRowColors(True)
         hdr = self.table.horizontalHeader()
+        hdr.setMinimumSectionSize(44)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(5, QHeaderView.ResizeToContents)
-        hdr.setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        hdr.setSectionResizeMode(6, QHeaderView.Interactive)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeToContents)
         hdr.setSectionResizeMode(8, QHeaderView.Stretch)
         hdr.setSectionResizeMode(9, QHeaderView.ResizeToContents)
+        self.table.setColumnWidth(6, 112)
         self.table.itemChanged.connect(self._on_table_item_changed)
         tpl.addWidget(self.table, 1)
         splitter.addWidget(table_panel)
@@ -280,11 +292,14 @@ class TimestampTab(QWidget):
         script_panel = QFrame()
         script_panel.setObjectName("Panel")
         spl = QVBoxLayout(script_panel)
+        spl.setContentsMargins(12, 10, 12, 10)
         s_head = QHBoxLayout()
-        s_head.addWidget(QLabel("📝 SKRIP / DATA SUMBER (Auto-load dari 01_INPUT\\skrip, drag-drop, atau paste AI di sini)"))
+        s_title = QLabel("SKRIP / DATA SUMBER (Auto-load dari 01_INPUT\\skrip, drag-drop, atau paste di sini)")
+        s_title.setStyleSheet("font-weight:700;")
+        s_head.addWidget(s_title)
         s_head.addStretch()
         self.script_stats = QLabel("0 karakter")
-        self.script_stats.setStyleSheet("color:#8f9aa6;")
+        self.script_stats.setStyleSheet(f"color:{PALETTE['text_muted']};")
         s_head.addWidget(self.script_stats)
         spl.addLayout(s_head)
 
@@ -459,11 +474,11 @@ class TimestampTab(QWidget):
         if not path:
             return
         ext = Path(path).suffix.lower()
-        if ext == ".srt" or "srt" in selected_filter.lower() and not ext:
+        if ext == ".srt" or ("srt" in selected_filter.lower() and not ext):
             Path(path).write_text(export_segments_srt(self.segments), encoding="utf-8")
-        elif ext == ".csv" or "csv" in selected_filter.lower() and not ext:
+        elif ext == ".csv" or ("csv" in selected_filter.lower() and not ext):
             Path(path).write_text(export_segments_csv(self.segments), encoding="utf-8-sig")
-        elif ext == ".json" or "json" in selected_filter.lower() and not ext:
+        elif ext == ".json" or ("json" in selected_filter.lower() and not ext):
             payload = [s.to_dict() for s in self.segments]
             Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
@@ -520,36 +535,33 @@ class TimestampTab(QWidget):
         self.issue_list.clear()
         if not self.segments:
             self.banner.setStyleSheet(
-                "QFrame#ValidationBanner { background:#1b222b; border:1px solid #35414d; border-radius:10px; padding:6px; }"
+                f"QFrame#ValidationBanner {{ background:{PALETTE['surface']}; border:1px solid {PALETTE['border']}; border-radius:9px; padding:4px; }}"
             )
-            self.banner_title.setText("⏳ BELUM ADA SEGMEN — Klik 'Ekstrak Otomatis', 'Import AI', atau drag & drop file")
+            self.banner_title.setText("BELUM ADA SEGMEN: Klik Ekstrak Otomatis, Import / Paste AI, atau drag & drop file")
             self.proceed_btn.setEnabled(False)
             self.issue_list.hide()
             return
 
         if res.is_valid:
             self.banner.setStyleSheet(
-                "QFrame#ValidationBanner { background:#132a1d; border:1px solid #2b7a4b; border-radius:10px; padding:6px; }"
+                f"QFrame#ValidationBanner {{ background:{PALETTE['success_bg']}; border:1px solid {PALETTE['success_border']}; border-radius:9px; padding:4px; }}"
             )
-            self.banner_title.setText(f"✓ {res.summary}")
+            self.banner_title.setText(f"VALID | {res.summary}")
             self.proceed_btn.setEnabled(True)
         else:
             self.banner.setStyleSheet(
-                "QFrame#ValidationBanner { background:#2e1619; border:1px solid #a83c47; border-radius:10px; padding:6px; }"
+                f"QFrame#ValidationBanner {{ background:{PALETTE['danger_bg']}; border:1px solid {PALETTE['danger_border']}; border-radius:9px; padding:4px; }}"
             )
-            self.banner_title.setText(f"✕ {res.summary}")
+            self.banner_title.setText(f"TIDAK VALID | {res.summary}")
             self.proceed_btn.setEnabled(False)
 
         issues = list(res.errors) + list(res.warnings)
         if issues:
             for iss in issues:
-                prefix = "❌ ERROR" if iss.severity == "error" else "⚠ INFO"
-                item = QListWidgetItem(f"{prefix}: {iss.message}")
+                prefix = "[ERROR]" if iss.severity == "error" else "[INFO]"
+                item = QListWidgetItem(f"{prefix} {iss.message}")
                 item.setData(Qt.UserRole, iss.segment_index)
-                if iss.severity == "error":
-                    item.setForeground(QColor("#ff9aa2"))
-                else:
-                    item.setForeground(QColor("#ffd180"))
+                item.setForeground(QColor("#F29BA3" if iss.severity == "error" else "#E9BE72"))
                 self.issue_list.addItem(item)
             self.issue_list.show()
         else:
@@ -564,6 +576,7 @@ class TimestampTab(QWidget):
 
     def _populate_table(self):
         self._updating_table = True
+        mono = monospace_font(10)
         try:
             err_rows = {e.segment_index for e in self.validation.errors}
             warn_rows = {w.segment_index for w in self.validation.warnings}
@@ -584,23 +597,32 @@ class TimestampTab(QWidget):
                 tipe_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(row, 2, tipe_item)
 
-                self.table.setItem(row, 3, QTableWidgetItem(seg.start))
-                self.table.setItem(row, 4, QTableWidgetItem(seg.end))
+                s_item = QTableWidgetItem(seg.start)
+                s_item.setFont(mono)
+                self.table.setItem(row, 3, s_item)
+
+                e_item = QTableWidgetItem(seg.end)
+                e_item.setFont(mono)
+                self.table.setItem(row, 4, e_item)
 
                 dur_txt = format_seconds(seg.duration_seconds) if seg.duration_seconds > 0 else "-"
                 dur_item = QTableWidgetItem(dur_txt)
+                dur_item.setFont(mono)
                 dur_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(row, 5, dur_item)
 
                 mode_cb = QComboBox()
                 mode_cb.addItem("3/10", "310")
                 mode_cb.addItem("UTUH", "full")
+                mode_cb.setMinimumWidth(96)
+                mode_cb.setStyleSheet("padding: 2px 8px; min-height: 24px;")
                 mode_cb.setCurrentIndex(1 if seg.cut_mode == "full" else 0)
                 mode_cb.currentIndexChanged.connect(lambda _idx, r=row, cb=mode_cb: self._on_mode_changed(r, cb))
                 self.table.setCellWidget(row, 6, mode_cb)
 
                 est = seg.estimated_clip_seconds(take_sec=self.take_sec, skip_sec=self.skip_sec)
                 est_item = QTableWidgetItem(f"~{est:.1f}s" if est > 0 else "-")
+                est_item.setFont(mono)
                 est_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 self.table.setItem(row, 7, est_item)
 
@@ -608,27 +630,29 @@ class TimestampTab(QWidget):
 
                 if not seg.enabled:
                     st_txt = "Nonaktif"
-                    st_color = QColor("#8f9aa6")
+                    st_color = QColor(PALETTE["text_dim"])
                 elif row in err_rows:
-                    st_txt = "✕ ERROR"
-                    st_color = QColor("#ff7b89")
+                    st_txt = "ERROR"
+                    st_color = QColor(PALETTE["danger"])
                 elif row in warn_rows:
-                    st_txt = "⚠ CEK"
-                    st_color = QColor("#ffd180")
+                    st_txt = "CEK"
+                    st_color = QColor(PALETTE["warning"])
                 else:
-                    st_txt = "✓ OK"
-                    st_color = QColor("#6de39e")
+                    st_txt = "OK"
+                    st_color = QColor(PALETTE["success"])
                 st_item = QTableWidgetItem(st_txt)
                 st_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 st_item.setForeground(st_color)
                 self.table.setItem(row, 9, st_item)
 
                 if seg.kind == "visual_gap":
-                    bg = QColor("#18222e")
+                    bg = QColor("#221E1A")
                     for c in (0, 1, 2, 3, 4, 5, 7, 8, 9):
                         it = self.table.item(row, c)
                         if it:
                             it.setBackground(bg)
+            if self.table.columnWidth(6) < 112:
+                self.table.setColumnWidth(6, 112)
         finally:
             self._updating_table = False
 
