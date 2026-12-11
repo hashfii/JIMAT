@@ -9,7 +9,7 @@ import soundfile as sf
 
 from core.pause_parser import parse_pause_markers
 from core.text_normalizer import apply_glossary, normalize_indonesian_tts
-from core.video_cutter import find_ffmpeg
+from core.video_cutter import _run_ffmpeg, find_ffmpeg
 from engine.voxcpm_engine import VoxCPMEngine
 
 try:
@@ -18,6 +18,7 @@ except Exception:
     edge_tts = None
 
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_EDGE_TIMEOUT_SEC = 25.0
 
 
 class DraftTTSEngine:
@@ -90,13 +91,37 @@ class DraftTTSEngine:
             arr = librosa.resample(arr, orig_sr=int(sr), target_sr=int(target_sr))
         return np.asarray(arr, dtype=np.float32)
 
+    def _mp3_bytes_or_file_to_wav(self, mp3_path: Path, wav_path: Path) -> np.ndarray:
+        ffmpeg = find_ffmpeg()
+        if ffmpeg:
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(mp3_path),
+                    "-ac", "1", "-ar", str(self.sample_rate), "-c:a", "pcm_s16le",
+                    str(wav_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=_SUBPROCESS_FLAGS,
+                timeout=60,
+            )
+            if proc.returncode == 0 and wav_path.is_file() and wav_path.stat().st_size > 0:
+                audio, sr = sf.read(str(wav_path), dtype="float32")
+                return self._to_mono_48k(audio, sr, self.sample_rate)
+
+        import librosa
+
+        audio, sr = librosa.load(str(mp3_path), sr=self.sample_rate, mono=True)
+        return np.asarray(audio, dtype=np.float32)
+
     def _synthesize_edge_tts(self, text: str) -> np.ndarray:
         if edge_tts is None:
             raise RuntimeError("edge-tts tidak terpasang.")
 
         async def _save_mp3(out_mp3: str) -> None:
             comm = edge_tts.Communicate(text, self.voice)
-            await comm.save(out_mp3)
+            await asyncio.wait_for(comm.save(out_mp3), timeout=_EDGE_TIMEOUT_SEC)
 
         with tempfile.TemporaryDirectory(prefix="jimat_edgetts_") as td:
             mp3_path = Path(td) / "chunk.mp3"
@@ -110,31 +135,48 @@ class DraftTTSEngine:
 
             if not mp3_path.is_file() or mp3_path.stat().st_size == 0:
                 raise RuntimeError("Edge-TTS menghasilkan audio kosong.")
+            return self._mp3_bytes_or_file_to_wav(mp3_path, wav_path)
 
-            ffmpeg = find_ffmpeg()
-            if ffmpeg:
-                proc = subprocess.run(
-                    [
-                        ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
-                        "-i", str(mp3_path),
-                        "-ac", "1", "-ar", str(self.sample_rate), "-c:a", "pcm_s16le",
-                        str(wav_path),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    creationflags=_SUBPROCESS_FLAGS,
-                    timeout=60,
-                )
-                if proc.returncode == 0 and wav_path.is_file() and wav_path.stat().st_size > 0:
-                    audio, sr = sf.read(str(wav_path), dtype="float32")
-                    return self._to_mono_48k(audio, sr, self.sample_rate)
+    def _synthesize_edge_tts_batch(self, chunks: list[str], stop_event=None) -> list[np.ndarray | None]:
+        """Fetch multiple Edge-TTS chunks concurrently in one event loop with Semaphore(3) and timeout."""
+        if edge_tts is None or not chunks:
+            return [None for _ in chunks]
 
-            import librosa
+        results: list[np.ndarray | None] = [None] * len(chunks)
 
-            audio, sr = librosa.load(str(mp3_path), sr=self.sample_rate, mono=True)
-            return np.asarray(audio, dtype=np.float32)
+        async def _run_batch() -> None:
+            sem = asyncio.Semaphore(3)
+            with tempfile.TemporaryDirectory(prefix="jimat_edgetts_batch_") as td:
+                td_path = Path(td)
 
-    def _synthesize_sapi_offline(self, text: str) -> np.ndarray:
+                async def _one(i: int, chunk_text: str) -> None:
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    async with sem:
+                        if stop_event is not None and stop_event.is_set():
+                            return
+                        mp3_path = td_path / f"c_{i}.mp3"
+                        wav_path = td_path / f"c_{i}.wav"
+                        try:
+                            comm = edge_tts.Communicate(chunk_text, self.voice)
+                            await asyncio.wait_for(comm.save(str(mp3_path)), timeout=_EDGE_TIMEOUT_SEC)
+                            if mp3_path.is_file() and mp3_path.stat().st_size > 0:
+                                arr = self._mp3_bytes_or_file_to_wav(mp3_path, wav_path)
+                                if arr.size > 0 and np.all(np.isfinite(arr)):
+                                    results[i] = (arr - float(np.mean(arr))).astype(np.float32, copy=False)
+                        except Exception:
+                            results[i] = None
+
+                await asyncio.gather(*(_one(i, txt) for i, txt in enumerate(chunks)))
+
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(_run_batch())
+        finally:
+            loop.close()
+        return results
+
+    def _synthesize_sapi_offline(self, text: str, stop_event=None) -> np.ndarray:
         if os.name != "nt":
             raise RuntimeError("Windows SAPI fallback hanya tersedia di Windows.")
 
@@ -154,26 +196,48 @@ class DraftTTSEngine:
             "$s.Dispose()"
         )
 
+        import time
+
         with tempfile.TemporaryDirectory(prefix="jimat_sapi_") as td:
             wav_path = Path(td) / "sapi.wav"
             env = os.environ.copy()
             env["JIMAT_TTS_TEXT"] = text
             env["JIMAT_TTS_OUT"] = str(wav_path)
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
                 env=env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 creationflags=_SUBPROCESS_FLAGS,
-                timeout=60,
             )
+            deadline = time.monotonic() + 60.0
+            try:
+                while proc.poll() is None:
+                    if stop_event is not None and stop_event.is_set():
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=1.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        raise InterruptedError("Generate VO dihentikan.")
+                    if time.monotonic() > deadline:
+                        proc.kill()
+                        raise RuntimeError("Windows SAPI timeout > 60s.")
+                    time.sleep(0.05)
+            finally:
+                if proc.stderr is not None:
+                    err_bytes = proc.stderr.read()
+                    proc.stderr.close()
+                else:
+                    err_bytes = b""
+
             if proc.returncode != 0 or not wav_path.is_file() or wav_path.stat().st_size <= 44:
-                err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+                err = err_bytes.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"Windows SAPI gagal mensintesis suara: {err or 'output kosong'}")
             audio, sr = sf.read(str(wav_path), dtype="float32")
             return self._to_mono_48k(audio, sr, self.sample_rate)
 
-    def _synthesize_chunk(self, text: str) -> np.ndarray:
+    def _synthesize_chunk(self, text: str, stop_event=None) -> np.ndarray:
         if edge_tts is not None:
             try:
                 wav = self._synthesize_edge_tts(text)
@@ -182,7 +246,7 @@ class DraftTTSEngine:
                     return (wav - float(np.mean(wav))).astype(np.float32, copy=False)
             except Exception:
                 pass
-        wav = self._synthesize_sapi_offline(text)
+        wav = self._synthesize_sapi_offline(text, stop_event=stop_event)
         self.backend_name = "Windows SAPI Offline"
         if wav.size > 0:
             wav = (wav - float(np.mean(wav))).astype(np.float32, copy=False)
@@ -240,6 +304,12 @@ class DraftTTSEngine:
         generated: list[np.ndarray] = []
         done_chunks = 0
 
+        speech_texts = [str(val) for kind, val in plan if kind == "speech"]
+        prefetched: list[np.ndarray | None] = [None] * len(speech_texts)
+        if edge_tts is not None and len(speech_texts) > 1:
+            prefetched = self._synthesize_edge_tts_batch(speech_texts, stop_event=stop_event)
+
+        speech_pos = 0
         for kind, val in plan:
             if stop_event is not None and stop_event.is_set():
                 raise InterruptedError("Generate VO dihentikan.")
@@ -249,7 +319,12 @@ class DraftTTSEngine:
                     generated.append(np.zeros(pause_samples, dtype=np.float32))
                 continue
 
-            wav_chunk = self._synthesize_chunk(str(val))
+            wav_chunk = prefetched[speech_pos]
+            speech_pos += 1
+            if wav_chunk is not None:
+                self.backend_name = "Edge-TTS id-ID"
+            else:
+                wav_chunk = self._synthesize_chunk(str(val), stop_event=stop_event)
             generated.append(wav_chunk)
             done_chunks += 1
             if progress_cb is not None:
@@ -272,7 +347,18 @@ class DraftTTSEngine:
         if output_wav:
             out_path = Path(output_wav)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            sf.write(str(out_path), wav, sr, subtype="PCM_16")
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.stem}_", suffix=".tmp.wav", dir=str(out_path.parent))
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                sf.write(str(tmp_path), wav, sr, subtype="PCM_16", format="WAV")
+                os.replace(tmp_path, out_path)
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
         if progress_cb is not None:
             progress_cb(100)
         return wav

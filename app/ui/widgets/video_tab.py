@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.capcut_packager import _index_audio_directory
+from core.crash_guard import safe_open_path
 from core.timestamp_engine import TimestampSegment, ValidationResult
 from core.video_cutter import (
     compute_autofit_take_skip,
@@ -485,15 +487,19 @@ class VideoTab(QWidget):
         self._probe_thread = None
         self._probe_worker = None
 
-    def shutdown_background_tasks(self):
+    def shutdown_background_tasks(self) -> list[QThread]:
         self.stop_event.set()
         self.pause_event.clear()
+        dangling: list[QThread] = []
         if self._probe_thread is not None and self._probe_thread.isRunning():
             self._probe_thread.quit()
-            self._probe_thread.wait(1500)
+            if not self._probe_thread.wait(1500):
+                dangling.append(self._probe_thread)
         if self.worker_thread is not None and self.worker_thread.isRunning():
             self.worker_thread.quit()
-            self.worker_thread.wait(2500)
+            if not self.worker_thread.wait(2500):
+                dangling.append(self.worker_thread)
+        return dangling
 
     def _apply_encoder_profile(self, profile: dict):
         selected = str(profile.get("selected", "libx264"))
@@ -661,6 +667,7 @@ class VideoTab(QWidget):
         take = float(self.take_spin.value())
         skip = float(self.skip_spin.value())
         use_fit = self.auto_fit_vo.isChecked()
+        audio_index = _index_audio_directory(Path(self.audio_dir)) if (use_fit and self.audio_dir) else None
         self._row_by_stem.clear()
         self._visible_segments = list(enabled)
         mono = monospace_font(10)
@@ -679,7 +686,12 @@ class VideoTab(QWidget):
             else:
                 if use_fit:
                     eff_take, eff_skip, fitted = compute_autofit_take_skip(
-                        seg, take_sec=take, skip_sec=skip, audio_dir=self.audio_dir, vo_speed=self.vo_speed
+                        seg,
+                        take_sec=take,
+                        skip_sec=skip,
+                        audio_dir=self.audio_dir,
+                        vo_speed=self.vo_speed,
+                        audio_index=audio_index,
                     )
                 if fitted:
                     mode_txt = f"3/10 ({eff_take:.0f}/{eff_skip:g} Fit)"
@@ -839,14 +851,14 @@ class VideoTab(QWidget):
         if not run_all:
             self._run_target_count = 1
 
-        self.worker_thread = QThread()
+        thread = QThread()
         video_filters = {
             "mirror": self.mirror_chk.isChecked(),
             "zoom_pct": int(self.zoom_spin.value()),
             "auto_crop_bars": self.auto_crop_chk.isChecked(),
             "vertical_916": self.vertical_916_chk.isChecked(),
         }
-        self.worker = VideoCutWorker(
+        worker = VideoCutWorker(
             segments=self.segments,
             video_path=self.video_path,
             output_dir=self.output_dir,
@@ -870,16 +882,18 @@ class VideoTab(QWidget):
             video_filters=video_filters,
             auto_reencode_short_full=self.reencode_short_full_chk.isChecked(),
         )
-        self.worker.moveToThread(self.worker_thread)
-        self.worker_thread.started.connect(self.worker.run)
-        self.worker.clip_updated.connect(self._on_clip_updated)
-        self.worker.clip_progress.connect(self._on_clip_progress)
-        self.worker.fatal.connect(self._on_fatal)
-        self.worker.finished.connect(self._on_finished)
-        self.worker.finished.connect(self.worker_thread.quit)
-        self.worker_thread.finished.connect(self._cleanup_worker)
+        self.worker_thread = thread
+        self.worker = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.clip_updated.connect(self._on_clip_updated)
+        worker.clip_progress.connect(self._on_clip_progress)
+        worker.fatal.connect(self._on_fatal)
+        worker.finished.connect(self._on_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(lambda t=thread, w=worker: self._cleanup_worker(t, w))
         self._set_running_ui(True)
-        self.worker_thread.start()
+        thread.start()
 
     def _set_running_ui(self, running: bool):
         self.cut_all_btn.setEnabled((not running) and self.validation.is_valid)
@@ -911,15 +925,18 @@ class VideoTab(QWidget):
         self._update_overview()
         self.videos_updated.emit()
 
-    def _cleanup_worker(self):
-        if self.worker_thread is not None:
-            self.worker_thread.deleteLater()
-        if self.worker is not None:
-            self.worker.deleteLater()
-        self.worker_thread = None
-        self.worker = None
-        self.pause_event.clear()
-        self.stop_event.clear()
+    def _cleanup_worker(self, thread: QThread | None = None, worker: VideoCutWorker | None = None):
+        t = thread or self.worker_thread
+        w = worker or self.worker
+        if t is not None:
+            t.deleteLater()
+        if w is not None:
+            w.deleteLater()
+        if thread is None or self.worker_thread is thread:
+            self.worker_thread = None
+            self.worker = None
+            self.pause_event.clear()
+            self.stop_event.clear()
 
     def toggle_pause(self):
         if not self._is_running():
@@ -960,8 +977,8 @@ class VideoTab(QWidget):
             dlg.exec()
             return
         out_path = seg.output_video or os.path.join(self.output_dir, f"{seg.file_stem}.mp4")
-        if os.path.exists(out_path):
-            os.startfile(out_path)
+        if os.path.isfile(out_path):
+            safe_open_path(out_path, self)
         else:
             info = (
                 f"File      : {seg.file_stem}.mp4\n"
@@ -974,8 +991,8 @@ class VideoTab(QWidget):
 
     def open_clip(self, seg: TimestampSegment):
         path = seg.output_video or os.path.join(self.output_dir, f"{seg.file_stem}.mp4")
-        if os.path.exists(path):
-            os.startfile(path)
+        if os.path.isfile(path):
+            safe_open_path(path, self)
         else:
             QMessageBox.information(self, "Belum Ada Klip", f"{seg.file_stem}.mp4 belum dibuat.")
 
@@ -983,4 +1000,4 @@ class VideoTab(QWidget):
         if not self.output_dir:
             return
         os.makedirs(self.output_dir, exist_ok=True)
-        os.startfile(self.output_dir)
+        safe_open_path(self.output_dir, self)

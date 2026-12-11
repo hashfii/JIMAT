@@ -1,5 +1,5 @@
 import argparse
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
@@ -23,6 +23,7 @@ from core.asset_loader import (
     list_video_files,
     load_script_with_format,
 )
+from core.crash_guard import prune_directory_cache
 from core.timestamp_engine import (
     TimestampSegment,
     extract_timestamps_auto,
@@ -33,12 +34,31 @@ from core.timestamp_engine import (
 )
 
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-_PROBE_CACHE: dict[tuple[str, int, int], dict] = {}
-_CROP_CACHE: dict[tuple[str, int, int], str | None] = {}
-_THUMB_CACHE: dict[tuple[str, float, int], tuple[int, int, Path]] = {}
+_FFMPEG_PROC_FLAGS = (
+    _SUBPROCESS_FLAGS | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
+    if os.name == "nt"
+    else 0
+)
+_PROBE_CACHE: OrderedDict[tuple[str, int, int], dict] = OrderedDict()
+_CROP_CACHE: OrderedDict[tuple[str, int, int], str | None] = OrderedDict()
+_THUMB_CACHE: OrderedDict[tuple[str, float, int], tuple[int, int, Path]] = OrderedDict()
 _GPU_CACHE: list[dict] | None = None
 _PROFILE_CACHE: dict[str, dict] = {}
 _CACHE_LOCK = threading.Lock()
+
+
+def _lru_get(cache: OrderedDict, key):
+    val = cache.get(key)
+    if val is not None or key in cache:
+        cache.move_to_end(key)
+    return val
+
+
+def _lru_set(cache: OrderedDict, key, val, max_size: int) -> None:
+    cache[key] = val
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
 
 _HW_ENCODERS = ("h264_nvenc", "h264_amf", "h264_qsv")
 _VIRTUAL_GPU_RE = re.compile(
@@ -214,7 +234,7 @@ def probe_video_info(video_path: str | Path) -> dict | None:
         return None
 
     with _CACHE_LOCK:
-        cached = _PROBE_CACHE.get(cache_key)
+        cached = _lru_get(_PROBE_CACHE, cache_key)
         if cached is not None:
             return dict(cached)
 
@@ -260,7 +280,7 @@ def probe_video_info(video_path: str | Path) -> dict | None:
             "has_audio": a_stream is not None,
         }
         with _CACHE_LOCK:
-            _PROBE_CACHE[cache_key] = info
+            _lru_set(_PROBE_CACHE, cache_key, info, max_size=512)
         return dict(info)
     except Exception:
         return None
@@ -277,7 +297,7 @@ _CROPDETECT_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 
 
 def detect_crop_box(video_path: str | Path) -> str | None:
-    """Detect non-black content crop box (w:h:x:y) via cached fast FFmpeg cropdetect probe."""
+    """Detect non-black content crop box (w:h:x:y) via cached multi-point FFmpeg cropdetect union."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         return None
@@ -292,57 +312,85 @@ def detect_crop_box(video_path: str | Path) -> str | None:
 
     with _CACHE_LOCK:
         if cache_key in _CROP_CACHE:
-            return _CROP_CACHE[cache_key]
+            return _lru_get(_CROP_CACHE, cache_key)
 
     info = probe_video_info(p)
     duration = info.get("duration") if info else None
     full_w = int(info.get("width") or 0) if info else 0
     full_h = int(info.get("height") or 0) if info else 0
 
-    if duration is not None and duration < 1.5:
-        seek = 0.0
-        probe_dur = max(0.2, min(0.5, float(duration)))
-    elif duration is not None and duration < 2.2:
-        seek = 0.5
-        probe_dur = 0.5
+    if duration is not None and float(duration) >= 10.0:
+        dur = float(duration)
+        sample_points = [(dur * 0.15, 0.8), (dur * 0.40, 0.8), (dur * 0.70, 0.8)]
+    elif duration is not None and float(duration) >= 3.0:
+        dur = float(duration)
+        sample_points = [(dur * 0.20, 0.6), (dur * 0.60, 0.6)]
+    elif duration is not None and float(duration) < 1.5:
+        sample_points = [(0.0, max(0.2, min(0.5, float(duration))))]
+    elif duration is not None and float(duration) < 2.2:
+        sample_points = [(0.5, 0.5)]
     else:
-        seek = 1.0
-        probe_dur = 1.0
+        sample_points = [(1.0, 1.0)]
+
+    boxes: list[tuple[int, int, int, int]] = []
+    for seek, probe_dur in sample_points:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg, "-nostdin", "-hide_banner",
+                    "-ss", f"{seek:.3f}",
+                    "-i", str(p),
+                    "-t", f"{probe_dur:.3f}",
+                    "-vf", "cropdetect=24:16:0",
+                    "-f", "null", "-",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_SUBPROCESS_FLAGS,
+                timeout=15,
+            )
+            matches = _CROPDETECT_RE.findall(proc.stderr or "")
+            if matches:
+                w, h, x, y = (int(v) for v in matches[-1])
+                if w >= 16 and h >= 16:
+                    boxes.append((x, y, x + w, y + h))
+        except Exception:
+            continue
 
     crop_box: str | None = None
-    try:
-        proc = subprocess.run(
-            [
-                ffmpeg, "-nostdin", "-hide_banner",
-                "-ss", f"{seek:.3f}",
-                "-i", str(p),
-                "-t", f"{probe_dur:.3f}",
-                "-vf", "cropdetect=24:16:0",
-                "-f", "null", "-",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=_SUBPROCESS_FLAGS,
-            timeout=15,
-        )
-        matches = _CROPDETECT_RE.findall(proc.stderr or "")
-        if matches:
-            w, h, x, y = (int(v) for v in matches[-1])
-            if w >= 16 and h >= 16:
-                if full_w > 0 and full_h > 0:
-                    # Ignore <=14px rounding artifacts from cropdetect's round=16 (e.g. 1080->1072, 360->352)
-                    if (full_w - w) >= 16 or (full_h - h) >= 16:
-                        crop_box = f"{w}:{h}:{x}:{y}"
-                elif x > 0 or y > 0:
-                    crop_box = f"{w}:{h}:{x}:{y}"
-    except Exception:
-        crop_box = None
+    if boxes:
+        min_x = min(b[0] for b in boxes)
+        min_y = min(b[1] for b in boxes)
+        max_x2 = max(b[2] for b in boxes)
+        max_y2 = max(b[3] for b in boxes)
+
+        min_x = max(0, min_x - (min_x % 2))
+        min_y = max(0, min_y - (min_y % 2))
+        if full_w > 0:
+            max_x2 = min(full_w, max_x2)
+        if full_h > 0:
+            max_y2 = min(full_h, max_y2)
+
+        uw = (max_x2 - min_x + 1) & ~1
+        uh = (max_y2 - min_y + 1) & ~1
+        if full_w > 0 and min_x + uw > full_w:
+            uw = (full_w - min_x) & ~1
+        if full_h > 0 and min_y + uh > full_h:
+            uh = (full_h - min_y) & ~1
+
+        if uw >= 16 and uh >= 16:
+            if full_w > 0 and full_h > 0:
+                # Ignore <=14px rounding artifacts from cropdetect's round=16 (e.g. 1080->1072, 360->352)
+                if (full_w - uw) >= 16 or (full_h - uh) >= 16:
+                    crop_box = f"{uw}:{uh}:{min_x}:{min_y}"
+            elif min_x > 0 or min_y > 0:
+                crop_box = f"{uw}:{uh}:{min_x}:{min_y}"
 
     with _CACHE_LOCK:
-        _CROP_CACHE[cache_key] = crop_box
+        _lru_set(_CROP_CACHE, cache_key, crop_box, max_size=64)
     return crop_box
 
 
@@ -351,8 +399,11 @@ def extract_frame_thumbnail(
     timestamp_sec: float,
     out_jpg: str | Path,
     width: int = 320,
+    stop_event: threading.Event | None = None,
 ) -> Path | None:
-    """Extract a single frame thumbnail at timestamp_sec (cached by resolved path, 0.1s ts, width)."""
+    """Extract a single frame thumbnail atomically at timestamp_sec (cached & pruned)."""
+    if stop_event is not None and stop_event.is_set():
+        return None
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         return None
@@ -371,7 +422,7 @@ def extract_frame_thumbnail(
     out_p = Path(out_jpg)
 
     with _CACHE_LOCK:
-        cached = _THUMB_CACHE.get(key)
+        cached = _lru_get(_THUMB_CACHE, key)
         if cached is not None:
             c_mtime, c_size, c_path = cached
             if c_mtime == st.st_mtime_ns and c_size == st.st_size and c_path.is_file() and c_path.stat().st_size > 0:
@@ -384,6 +435,9 @@ def extract_frame_thumbnail(
                 except OSError:
                     return c_path
 
+    if stop_event is not None and stop_event.is_set():
+        return None
+
     ts = ts_raw
     info = probe_video_info(p)
     if info and info.get("duration") is not None:
@@ -391,33 +445,33 @@ def extract_frame_thumbnail(
         if dur > 0:
             ts = min(ts, max(0.0, dur - 0.15))
 
+    tmp_jpg = out_p.with_name(f".{out_p.stem}_{threading.get_ident()}.tmp.jpg")
     try:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
-            ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+            ffmpeg, "-y",
             "-ss", f"{ts:.3f}",
             "-i", str(p),
             "-frames:v", "1",
             "-vf", f"scale={w}:-2",
             "-q:v", "4",
-            str(out_p),
+            str(tmp_jpg),
         ]
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=_SUBPROCESS_FLAGS,
-            timeout=15,
-        )
-        if proc.returncode == 0 and out_p.is_file() and out_p.stat().st_size > 0:
+        _run_ffmpeg(cmd, stop_event=stop_event, stall_timeout_sec=15.0)
+        if tmp_jpg.is_file() and tmp_jpg.stat().st_size > 0:
+            os.replace(tmp_jpg, out_p)
             with _CACHE_LOCK:
-                _THUMB_CACHE[key] = (st.st_mtime_ns, st.st_size, out_p)
+                _lru_set(_THUMB_CACHE, key, (st.st_mtime_ns, st.st_size, out_p), max_size=300)
+            prune_directory_cache(out_p.parent, max_files=180, pattern="*.jpg")
             return out_p
     except Exception:
         pass
+    finally:
+        if tmp_jpg.exists():
+            try:
+                tmp_jpg.unlink()
+            except OSError:
+                pass
     return None
 
 
@@ -716,8 +770,9 @@ def compute_autofit_take_skip(
     audio_dir: str | Path | None = None,
     vo_speed: float = 1.0,
     min_skip: float = 0.0,
+    audio_index: dict[int, list[Path]] | None = None,
 ) -> tuple[float, float, bool]:
-    """Adjust skip_sec downward when a 3/10 clip would otherwise be shorter than its VO."""
+    """Adjust skip_sec downward via binary search when a 3/10 clip is shorter than its VO."""
     take = max(0.5, float(take_sec))
     skip = max(0.0, float(skip_sec))
     if segment.cut_mode != "310":
@@ -728,11 +783,15 @@ def compute_autofit_take_skip(
         return take, skip, False
 
     target_vo = 0.0
-    if audio_dir:
+    if audio_index is not None or audio_dir:
         try:
             from core.capcut_packager import find_audio_parts_for_segment, read_wav_duration
 
-            parts = find_audio_parts_for_segment(segment.part_number, Path(audio_dir))
+            parts = (
+                audio_index.get(segment.part_number, [])
+                if audio_index is not None
+                else find_audio_parts_for_segment(segment.part_number, Path(audio_dir))
+            )
             if parts:
                 durs = [read_wav_duration(p) for p in parts]
                 valid = [d for d in durs if d is not None]
@@ -751,15 +810,22 @@ def compute_autofit_take_skip(
     if cur_dur >= target_dur or skip <= min_skip:
         return take, skip, False
 
-    cand = round(skip - 0.5, 2)
     floor_skip = max(0.0, float(min_skip))
-    while cand >= floor_skip - 1e-6:
-        eff_skip = max(floor_skip, round(cand, 2))
+    max_steps = max(1, int((skip - floor_skip) / 0.5) + 1)
+    lo, hi = 1, max_steps
+    best_skip: float | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        eff_skip = max(floor_skip, round(skip - 0.5 * mid, 2))
         est = sum(d for _, d in compute_310_chunks(s_sec, e_sec, take_sec=take, skip_sec=eff_skip))
         if est >= target_dur:
-            return take, eff_skip, True
-        cand -= 0.5
+            best_skip = eff_skip
+            hi = mid - 1
+        else:
+            lo = mid + 1
 
+    if best_skip is not None:
+        return take, best_skip, best_skip < skip
     return take, floor_skip, floor_skip < skip
 
 
@@ -802,6 +868,15 @@ def build_cut_plan(
 ) -> list[dict]:
     """Build structured cut plan for all enabled segments."""
     out_dir = Path(output_dir)
+    audio_index: dict[int, list[Path]] | None = None
+    if auto_fit_vo and audio_dir:
+        try:
+            from core.capcut_packager import _index_audio_directory
+
+            audio_index = _index_audio_directory(Path(audio_dir))
+        except Exception:
+            audio_index = None
+
     plan: list[dict] = []
     for seg in segments:
         if not seg.enabled:
@@ -817,7 +892,12 @@ def build_cut_plan(
         else:
             if auto_fit_vo:
                 eff_take, eff_skip, fitted = compute_autofit_take_skip(
-                    seg, take_sec=take_sec, skip_sec=skip_sec, audio_dir=audio_dir, vo_speed=vo_speed
+                    seg,
+                    take_sec=take_sec,
+                    skip_sec=skip_sec,
+                    audio_dir=audio_dir,
+                    vo_speed=vo_speed,
+                    audio_index=audio_index,
                 )
             chunks = compute_310_chunks(s_sec, e_sec, take_sec=eff_take, skip_sec=eff_skip)
             chunk_count = len(chunks)
@@ -881,13 +961,25 @@ def _parse_ffmpeg_progress_line(line: str, expected_duration_sec: float) -> int 
     return min(98, max(5, int((sec / expected_duration_sec) * 95)))
 
 
+class _CombinedStop:
+    """Thread-safe stop flag triggered by either an external stop_event or internal local_stop."""
+
+    def __init__(self, external: threading.Event | None, internal: threading.Event):
+        self._external = external
+        self._internal = internal
+
+    def is_set(self) -> bool:
+        return self._internal.is_set() or (self._external is not None and self._external.is_set())
+
+
 def _run_ffmpeg(
     cmd: list[str],
     stop_event: threading.Event | None = None,
     expected_duration_sec: float | None = None,
     progress_cb=None,
+    stall_timeout_sec: float = 120.0,
 ) -> None:
-    """Execute ffmpeg without pipe deadlocks (draining pipes continuously) and optional live progress."""
+    """Execute ffmpeg without pipe deadlocks, with live progress and stall watchdog timeout."""
     full_cmd = list(cmd)
     if full_cmd:
         insert_idx = 1
@@ -902,30 +994,33 @@ def _run_ffmpeg(
             insert_idx += 2
 
     track_progress = progress_cb is not None and expected_duration_sec is not None and expected_duration_sec > 0
-    if track_progress:
+    enable_pipe_heartbeat = track_progress or stall_timeout_sec > 0
+    if enable_pipe_heartbeat and "-progress" not in full_cmd:
         pos = 1
         if "-loglevel" in full_cmd:
             pos = full_cmd.index("-loglevel") + 2
-        full_cmd[pos:pos] = ["-progress", "pipe:1", "-stats_period", "0.25"]
+        full_cmd[pos:pos] = ["-progress", "pipe:1", "-stats_period", "0.5"]
 
     proc = subprocess.Popen(
         full_cmd,
-        stdout=subprocess.PIPE if track_progress else subprocess.DEVNULL,
+        stdout=subprocess.PIPE if enable_pipe_heartbeat else subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        creationflags=_SUBPROCESS_FLAGS,
+        creationflags=_FFMPEG_PROC_FLAGS,
     )
 
     err_lines: deque[str] = deque(maxlen=80)
     threads: list[threading.Thread] = []
+    last_activity = [time.monotonic()]
 
     def _drain_stderr():
         if proc.stderr is None:
             return
         try:
             for line in proc.stderr:
+                last_activity[0] = time.monotonic()
                 s = line.rstrip()
                 if s:
                     err_lines.append(s)
@@ -936,17 +1031,19 @@ def _run_ffmpeg(
     t_err.start()
     threads.append(t_err)
 
-    if track_progress and proc.stdout is not None:
+    if enable_pipe_heartbeat and proc.stdout is not None:
         last_pct = -1
 
         def _read_progress():
             nonlocal last_pct
             try:
                 for line in proc.stdout:
-                    pct = _parse_ffmpeg_progress_line(line, float(expected_duration_sec))
-                    if pct is not None and pct > last_pct:
-                        last_pct = pct
-                        progress_cb(pct)
+                    last_activity[0] = time.monotonic()
+                    if track_progress:
+                        pct = _parse_ffmpeg_progress_line(line, float(expected_duration_sec))
+                        if pct is not None and pct > last_pct:
+                            last_pct = pct
+                            progress_cb(pct)
             except Exception:
                 pass
 
@@ -954,19 +1051,25 @@ def _run_ffmpeg(
         t_out.start()
         threads.append(t_out)
 
+    def _terminate_proc():
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                pass
+
     try:
         while proc.poll() is None:
             if stop_event and stop_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        pass
+                _terminate_proc()
                 raise InterruptedError("Proses dihentikan.")
+            if stall_timeout_sec > 0 and (time.monotonic() - last_activity[0]) > stall_timeout_sec:
+                _terminate_proc()
+                raise RuntimeError(f"ffmpeg macet/timeout > {int(stall_timeout_sec)}s tanpa progres.")
             time.sleep(0.08)
     finally:
         for pipe in (proc.stdout, proc.stderr):
@@ -1119,40 +1222,54 @@ def cut_segment(
             or bool(filter_args)
             or (auto_reencode_short_full and dur < 5.0)
         )
-        if not needs_reencode:
-            cmd = [
-                ffmpeg, "-y",
-                "-ss", f"{s_sec:.3f}",
-                "-i", str(src),
-                "-t", f"{dur:.3f}",
-                "-c", "copy",
-                "-movflags", "+faststart",
-                "-avoid_negative_ts", "make_zero",
-                str(out_mp4),
-            ]
-            _run_ffmpeg(cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
-        else:
-            full_audio_flags = ["-c:a", "aac"] if has_audio else ["-an"]
-            _run_with_hw_fallback(
-                ffmpeg=ffmpeg,
-                src=src,
-                seek_sec=s_sec,
-                dur_sec=dur,
-                active_encoder=active_encoder,
-                hw_decode=hwaccel_decode,
-                crf=crf,
-                preset=preset,
-                audio_flags=full_audio_flags,
-                out_file=out_mp4,
-                extra_mux_flags=["-movflags", "+faststart"],
-                video_filters=video_filters,
-                stop_event=stop_event,
-                expected_duration_sec=dur,
-                progress_cb=progress_cb,
-            )
+        tmp_out = out_dir / f".{segment.file_stem}.tmp.mp4"
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+        try:
+            if not needs_reencode:
+                cmd = [
+                    ffmpeg, "-y",
+                    "-ss", f"{s_sec:.3f}",
+                    "-i", str(src),
+                    "-t", f"{dur:.3f}",
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    "-avoid_negative_ts", "make_zero",
+                    str(tmp_out),
+                ]
+                _run_ffmpeg(cmd, stop_event=stop_event, expected_duration_sec=dur, progress_cb=progress_cb)
+            else:
+                full_audio_flags = ["-c:a", "aac"] if has_audio else ["-an"]
+                _run_with_hw_fallback(
+                    ffmpeg=ffmpeg,
+                    src=src,
+                    seek_sec=s_sec,
+                    dur_sec=dur,
+                    active_encoder=active_encoder,
+                    hw_decode=hwaccel_decode,
+                    crf=crf,
+                    preset=preset,
+                    audio_flags=full_audio_flags,
+                    out_file=tmp_out,
+                    extra_mux_flags=["-movflags", "+faststart"],
+                    video_filters=video_filters,
+                    stop_event=stop_event,
+                    expected_duration_sec=dur,
+                    progress_cb=progress_cb,
+                )
 
-        if not out_mp4.is_file() or out_mp4.stat().st_size == 0:
-            raise RuntimeError(f"Output video kosong untuk {segment.file_stem}.")
+            if not tmp_out.is_file() or tmp_out.stat().st_size <= 256:
+                raise RuntimeError(f"Output video kosong atau korup untuk {segment.file_stem}.")
+            os.replace(tmp_out, out_mp4)
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
         if progress_cb:
             progress_cb(100)
         return out_mp4
@@ -1176,15 +1293,23 @@ def cut_segment(
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_dir / f".{segment.file_stem}.tmp.mp4"
+    if tmp_out.exists():
+        try:
+            tmp_out.unlink()
+        except OSError:
+            pass
 
     max_workers = int(workers) if workers and int(workers) > 0 else get_recommended_workers(active_encoder)
     max_workers = max(1, min(max_workers, len(chunks)))
     cpus = os.cpu_count() or 4
     threads_per_worker = max(2, cpus // max_workers) if (max_workers > 1 and active_encoder == "libx264") else 0
     audio_flags = ["-an"] if (mute_310_audio or not has_audio) else ["-c:a", "aac"]
+    local_stop = threading.Event()
+    eff_stop = _CombinedStop(stop_event, local_stop)
 
     def _encode_chunk(idx: int, c_start: float, c_dur: float) -> tuple[int, Path | None]:
-        if not _wait_if_paused(pause_event, stop_event):
+        if not _wait_if_paused(pause_event, eff_stop):
             raise InterruptedError("Proses dihentikan.")
         chunk_file = tmp_dir / f"chunk_{idx:04d}.mp4"
         _run_with_hw_fallback(
@@ -1200,7 +1325,7 @@ def cut_segment(
             out_file=chunk_file,
             threads_per_worker=threads_per_worker,
             video_filters=video_filters,
-            stop_event=stop_event,
+            stop_event=eff_stop,
         )
         if chunk_file.is_file() and chunk_file.stat().st_size > 0:
             return idx, chunk_file
@@ -1220,11 +1345,12 @@ def cut_segment(
                 if progress_cb:
                     progress_cb(5 + int((done_count / total_chunks) * 87))
         else:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futures = [
-                    pool.submit(_encode_chunk, idx, c_start, c_dur)
-                    for idx, (c_start, c_dur) in enumerate(chunks)
-                ]
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            futures = [
+                pool.submit(_encode_chunk, idx, c_start, c_dur)
+                for idx, (c_start, c_dur) in enumerate(chunks)
+            ]
+            try:
                 for fut in as_completed(futures):
                     c_idx, c_path = fut.result()
                     if c_path is not None:
@@ -1232,6 +1358,14 @@ def cut_segment(
                     done_count += 1
                     if progress_cb:
                         progress_cb(5 + int((done_count / total_chunks) * 87))
+            except Exception:
+                local_stop.set()
+                for f in futures:
+                    f.cancel()
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
 
         chunk_paths = [chunk_map[i] for i in sorted(chunk_map)]
         if not chunk_paths:
@@ -1246,7 +1380,7 @@ def cut_segment(
                 "-i", str(chunk_paths[0]),
                 "-c", "copy",
                 "-movflags", "+faststart",
-                str(out_mp4),
+                str(tmp_out),
             ], stop_event=stop_event)
         else:
             concat_list = tmp_dir / "concat.txt"
@@ -1259,7 +1393,7 @@ def cut_segment(
                     "-i", str(concat_list),
                     "-c", "copy",
                     "-movflags", "+faststart",
-                    str(out_mp4),
+                    str(tmp_out),
                 ], stop_event=stop_event)
             except RuntimeError:
                 fb_args = build_video_encode_args("libx264", crf=crf, preset=preset)
@@ -1270,15 +1404,21 @@ def cut_segment(
                     *fb_args,
                     *audio_flags,
                     "-movflags", "+faststart",
-                    str(out_mp4),
+                    str(tmp_out),
                 ], stop_event=stop_event)
 
-        if not out_mp4.is_file() or out_mp4.stat().st_size == 0:
+        if not tmp_out.is_file() or tmp_out.stat().st_size <= 256:
             raise RuntimeError(f"Gagal menggabungkan klip {segment.file_stem}.")
+        os.replace(tmp_out, out_mp4)
         if progress_cb:
             progress_cb(100)
         return out_mp4
     finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

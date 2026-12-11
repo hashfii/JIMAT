@@ -179,6 +179,59 @@ class TestCapCutPackager(unittest.TestCase):
             self.assertTrue(info.get("has_audio"))
             self.assertEqual((info.get("width"), info.get("height")), (640, 360))
 
+    def test_exact_duration_prevents_cumulative_drift_and_missing_clip_rough_cut_sync(self):
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            self.skipTest("FFmpeg tidak tersedia")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            proj_dir = tmp_path / "proj"
+            vid_dir = tmp_path / "01_VIDEO_CLIPS"
+            aud_dir = tmp_path / "02_AUDIO_VO"
+            vid_dir.mkdir()
+            aud_dir.mkdir()
+
+            # Create 10 segments with slight sub-0.1s durations (1.24s) to verify zero rounding drift
+            sr = 48000
+            segs = []
+            mocked_durs = {}
+            for i in range(1, 11):
+                segs.append(TimestampSegment(part_number=i, kind="narration", start=f"00:{i:02d}", end=f"00:{i+2:02d}", text=f"Baris ke {i}"))
+                t = np.arange(int(sr * 0.5), dtype=np.float32) / sr
+                sf.write(str(aud_dir / f"Part_{i:03d}.wav"), 0.3 * np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32), sr, subtype="PCM_16")
+                mocked_durs[str((vid_dir / f"Part_{i:03d}.mp4").resolve())] = 1.24
+                (vid_dir / f"Part_{i:03d}.mp4").write_bytes(b"placeholder")
+
+            def _fake_probe(p):
+                return mocked_durs.get(str(Path(p).resolve()), 1.24)
+
+            with patch("core.capcut_packager.probe_video_duration", side_effect=_fake_probe):
+                wav_path, stats = export_master_vo_track(
+                    proj_dir, segs, vid_dir, aud_dir, sample_rate=48000, probe_video=True
+                )
+            # 10 * 1.24 = 12.400s (rounded 1.2 * 10 would have drifted to 12.0s)
+            self.assertAlmostEqual(stats["total_duration"], 12.4, places=2)
+            self.assertTrue(wav_path.is_file())
+
+            # Real FFmpeg Rough-Cut with middle clip missing (only Part_001 and Part_003 exist)
+            for fname in vid_dir.glob("Part_*.mp4"):
+                fname.unlink()
+            _run_ffmpeg_cmd([
+                ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=320x240:r=30:d=1.5",
+                "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid_dir / "Part_001.mp4"),
+            ])
+            _run_ffmpeg_cmd([
+                ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=green:s=320x240:r=30:d=1.5",
+                "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid_dir / "Part_003.mp4"),
+            ])
+            s1 = TimestampSegment(part_number=1, kind="narration", start="00:00", end="00:02", text="Satu")
+            s2 = TimestampSegment(part_number=2, kind="narration", start="00:02", end="00:05", text="Dua hilang")
+            s3 = TimestampSegment(part_number=3, kind="narration", start="00:05", end="00:07", text="Tiga")
+            out_rc = render_rough_cut_preview(proj_dir, [s1, s2, s3], vid_dir, aud_dir, encoder="libx264")
+            rc_info = probe_video_info(out_rc)
+            self.assertLessEqual(abs(float(rc_info["duration"]) - 3.0), 0.35)
+
 
 if __name__ == "__main__":
     unittest.main()

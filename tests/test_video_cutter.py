@@ -149,6 +149,86 @@ class TestVideoCutter(unittest.TestCase):
             self.assertEqual(info_916["width"], 1080)
             self.assertEqual(info_916["height"], 1920)
 
+    def test_autofit_with_audio_index_and_atomic_no_corrupt_mp4_on_stop(self):
+        import threading
+        from core.video_cutter import _run_ffmpeg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Pre-indexed audio lookup matches non-indexed result
+            seg = TimestampSegment(part_number=1, kind="narration", cut_mode="310", start="00:00", end="00:30", text="Singkat")
+            wav = tmp_path / "Part_001.wav"
+            import numpy as np, soundfile as sf
+            sf.write(str(wav), np.zeros(48000 * 12, dtype=np.float32), 48000, subtype="PCM_16")
+            t1, s1, ch1 = compute_autofit_take_skip(seg, take_sec=3.0, skip_sec=20.0, audio_dir=tmp_path)
+            t2, s2, ch2 = compute_autofit_take_skip(seg, take_sec=3.0, skip_sec=20.0, audio_index={1: [wav]})
+            self.assertEqual((t1, s1, ch1), (t2, s2, ch2))
+            self.assertTrue(ch1)
+
+            # Pre-set stop_event leaves zero final MP4 or leftover .tmp files
+            ffmpeg = find_ffmpeg()
+            if ffmpeg:
+                src = tmp_path / "src.mp4"
+                _run_ffmpeg_cmd([
+                    ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=black:s=320x240:r=30:d=3.0",
+                    "-an", "-c:v", "libx264", str(src),
+                ])
+                stop_ev = threading.Event()
+                stop_ev.set()
+                out_dir = tmp_path / "out"
+                seg_full = TimestampSegment(part_number=1, kind="visual_gap", cut_mode="full", start="00:00", end="00:02")
+                with self.assertRaises(InterruptedError):
+                    cut_segment(seg_full, src, out_dir, encoder="libx264", stop_event=stop_ev)
+                self.assertEqual(list(out_dir.glob("*")), [])
+
+                # Watchdog timeout aborts stalled subprocess cleanly via _run_ffmpeg
+                import io
+                from unittest.mock import MagicMock, patch
+
+                fake_proc = MagicMock()
+                fake_proc.poll.return_value = None
+                fake_proc.stdout = io.StringIO("")
+                fake_proc.stderr = io.StringIO("")
+                with patch("core.video_cutter.subprocess.Popen", return_value=fake_proc):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        _run_ffmpeg([ffmpeg, "-y", "-i", "in.mp4", "out.mp4"], stall_timeout_sec=0.25)
+                    self.assertIn("macet/timeout", str(ctx.exception))
+                    fake_proc.terminate.assert_called_once()
+
+    def test_detect_crop_box_multipoint_union_avoids_dark_intro(self):
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        from core.video_cutter import _CACHE_LOCK, _CROP_CACHE, detect_crop_box, find_ffmpeg
+
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            self.skipTest("ffmpeg tidak tersedia")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "dark_intro_letterbox.mp4"
+            # 0.0-1.2s pure black intro, 1.2-4.0s red 640x240 centered in 640x360 black letterbox
+            cmd = [
+                ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=640x360:d=1.2:r=24",
+                "-f", "lavfi", "-i", "color=c=red:s=640x240:d=2.8:r=24,pad=640:360:0:60:black",
+                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", "4.0",
+                str(clip),
+            ]
+            subprocess.run(cmd, check=True)
+            with _CACHE_LOCK:
+                _CROP_CACHE.clear()
+            crop = detect_crop_box(clip)
+            self.assertIsNotNone(crop)
+            w, h, x, y = (int(v) for v in str(crop).split(":"))
+            self.assertEqual(w, 640)
+            self.assertEqual(x, 0)
+            self.assertLessEqual(h, 256)
+            self.assertGreaterEqual(h, 224)
+            self.assertGreaterEqual(y, 48)
+            self.assertLessEqual(y, 72)
+
 
 if __name__ == "__main__":
     unittest.main()

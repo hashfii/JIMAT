@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -33,6 +33,7 @@ from core.asset_loader import (
     list_video_files,
     load_script_with_format,
 )
+from core.crash_guard import log_exception, write_json_atomic
 from core.document_reader import FILE_DIALOG_FILTER
 from core.capcut_packager import write_capcut_summary
 from core.settings_store import load_settings, save_settings
@@ -55,6 +56,9 @@ from ui.widgets.capcut_tab import CapCutTab
 from ui.widgets.timestamp_tab import TimestampTab
 from ui.widgets.video_tab import VideoTab
 from ui.widgets.voice_tab import Part, VoiceTab
+
+
+_DETACHED_THREADS: list = []
 
 
 class SkinBackground(QWidget):
@@ -89,7 +93,7 @@ class SkinBackground(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JIMAT STUDIO V4.6 | Alur Produksi Recap Video & VO")
+        self.setWindowTitle("JIMAT STUDIO V4.7 | Alur Produksi Recap Video & VO")
         self.resize(1340, 910)
 
         self.shared_assets_dir = get_shared_assets_dir()
@@ -101,6 +105,10 @@ class MainWindow(QMainWindow):
         self.current_project_file: str = ""
         self.segments: list[TimestampSegment] = []
         self.validation = ValidationResult(False, [], [], "Belum diekstrak.")
+        self._capcut_refresh_timer = QTimer(self)
+        self._capcut_refresh_timer.setSingleShot(True)
+        self._capcut_refresh_timer.setInterval(200)
+        self._capcut_refresh_timer.timeout.connect(self._refresh_capcut_and_stepper)
 
         self._build_ui()
         self._apply_saved_settings()
@@ -134,7 +142,7 @@ class MainWindow(QMainWindow):
         title_box.setSpacing(1)
         title = QLabel("JIMAT STUDIO")
         title.setObjectName("AppTitle")
-        sub = QLabel("Alur Terpadu v4.6: Input Media, Validasi Timestamp, Pemotongan Dual-Mode, Voice Over, dan Paket CapCut")
+        sub = QLabel("Alur Terpadu v4.7: Input Media, Validasi Timestamp, Pemotongan Dual-Mode, Voice Over, dan Paket CapCut")
         sub.setObjectName("Subtitle")
         title_box.addWidget(title)
         title_box.addWidget(sub)
@@ -242,12 +250,40 @@ class MainWindow(QMainWindow):
         return super().eventFilter(obj, event)
 
     def closeEvent(self, event):
+        busy_threads = []
+        if self.video_tab._is_running():
+            busy_threads.append("Pemotongan Video (JIMAT 310)")
+        if self.voice_tab._is_generation_running():
+            busy_threads.append("Generate Voice Over (JIMAT BUNSHIN)")
+        if self.capcut_tab._rough_thread is not None and self.capcut_tab._rough_thread.isRunning():
+            busy_threads.append("Render Rough-Cut (.MP4)")
+
+        if busy_threads and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            reply = QMessageBox.question(
+                self,
+                "Proses Masih Berjalan",
+                "Masih ada proses yang sedang berjalan:\n- "
+                + "\n- ".join(busy_threads)
+                + "\n\nHentikan proses dan tutup aplikasi sekarang?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                event.ignore()
+                return
+
+        self._capcut_refresh_timer.stop()
         self._save_user_settings()
-        if hasattr(self.timestamp_tab, "shutdown_background_tasks"):
-            self.timestamp_tab.shutdown_background_tasks()
-        self.video_tab.shutdown_background_tasks()
-        self.voice_tab.shutdown_background_tasks()
-        self.capcut_tab.shutdown_background_tasks()
+        dangling = []
+        for tab in (self.timestamp_tab, self.video_tab, self.voice_tab, self.capcut_tab):
+            if hasattr(tab, "shutdown_background_tasks"):
+                res = tab.shutdown_background_tasks()
+                if res:
+                    dangling.extend(res)
+        for t in dangling:
+            if t not in _DETACHED_THREADS:
+                _DETACHED_THREADS.append(t)
+                t.finished.connect(lambda th=t: _DETACHED_THREADS.remove(th) if th in _DETACHED_THREADS else None)
         super().closeEvent(event)
 
     def _setup_shortcuts(self):
@@ -537,25 +573,43 @@ class MainWindow(QMainWindow):
                     self.script_combo.blockSignals(False)
 
             if self.script_path and os.path.isfile(self.script_path):
-                raw_text, fmt = load_script_with_format(self.script_path)
-                if manifest_path.is_file():
-                    self.timestamp_tab.set_script_text(raw_text, auto_extract=False, source_format=fmt)
+                try:
+                    raw_text, fmt = load_script_with_format(self.script_path)
+                    if manifest_path.is_file():
+                        self.timestamp_tab.set_script_text(raw_text, auto_extract=False, source_format=fmt)
+                        data = load_manifest(manifest_path)
+                        self.timestamp_tab.load_segments(
+                            data.get("segments", []),
+                            outro_text=data.get("outro_text", ""),
+                            include_visual_gaps=data.get("include_visual_gaps", True),
+                            detected_format=fmt,
+                        )
+                    else:
+                        self.timestamp_tab.set_script_text(raw_text, auto_extract=True, source_format=fmt)
+                except Exception as exc:
+                    msg = log_exception("MainWindow.refresh_assets", exc)
+                    if auto_load and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                        QMessageBox.warning(
+                            self,
+                            "Gagal Memuat Skrip/Manifest",
+                            f"Sebagian data gagal dimuat saat refresh:\n{msg}",
+                        )
+            elif manifest_path.is_file():
+                try:
                     data = load_manifest(manifest_path)
                     self.timestamp_tab.load_segments(
                         data.get("segments", []),
                         outro_text=data.get("outro_text", ""),
                         include_visual_gaps=data.get("include_visual_gaps", True),
-                        detected_format=fmt,
                     )
-                else:
-                    self.timestamp_tab.set_script_text(raw_text, auto_extract=True, source_format=fmt)
-            elif manifest_path.is_file():
-                data = load_manifest(manifest_path)
-                self.timestamp_tab.load_segments(
-                    data.get("segments", []),
-                    outro_text=data.get("outro_text", ""),
-                    include_visual_gaps=data.get("include_visual_gaps", True),
-                )
+                except Exception as exc:
+                    msg = log_exception("MainWindow.refresh_assets.manifest", exc)
+                    if auto_load and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+                        QMessageBox.warning(
+                            self,
+                            "Manifest Timestamp Korup",
+                            f"Tidak dapat membaca {manifest_path.name}:\n{msg}",
+                        )
 
         self._update_assets_info()
 
@@ -702,8 +756,9 @@ class MainWindow(QMainWindow):
         self._refresh_capcut_and_stepper()
 
     def _on_outputs_updated(self):
-        self._refresh_capcut_and_stepper()
+        self._update_stepper()
         self._update_pipeline_button()
+        self._capcut_refresh_timer.start()
 
     def _refresh_capcut_and_stepper(self):
         self.capcut_tab.set_context(
@@ -746,33 +801,37 @@ class MainWindow(QMainWindow):
         self.stage_bar.set_stage_meta(3, cap_txt, cap_col)
 
     def save_validated_manifest(self):
-        json_path, txt_path = save_manifest(
-            project_dir=self.capcut_project_dir,
-            segments=self.segments,
-            validation=self.validation,
-            script_path=self.script_path,
-            video_path=self.video_path,
-            video_duration_sec=self.video_duration_sec,
-            include_visual_gaps=self.timestamp_tab.include_gaps_chk.isChecked(),
-            outro_text=self.timestamp_tab.outro_text,
-        )
-        summary_path = write_capcut_summary(
-            project_dir=self.capcut_project_dir,
-            segments=self.segments,
-            video_dir=self._video_out_dir(),
-            audio_dir=self._audio_out_dir(),
-            script_path=self.script_path,
-            video_path=self.video_path,
-            take_sec=float(self.video_tab.take_spin.value()),
-            skip_sec=float(self.video_tab.skip_spin.value()),
-            speed=float(self.voice_tab.speed_combo.currentData() or 1.0),
-            probe_video=False,
-        )
-        QMessageBox.information(
-            self,
-            "Timestamp Tersimpan",
-            f"Manifest tersimpan:\n• {json_path}\n• {txt_path}\n• {summary_path}",
-        )
+        try:
+            json_path, txt_path = save_manifest(
+                project_dir=self.capcut_project_dir,
+                segments=self.segments,
+                validation=self.validation,
+                script_path=self.script_path,
+                video_path=self.video_path,
+                video_duration_sec=self.video_duration_sec,
+                include_visual_gaps=self.timestamp_tab.include_gaps_chk.isChecked(),
+                outro_text=self.timestamp_tab.outro_text,
+            )
+            summary_path = write_capcut_summary(
+                project_dir=self.capcut_project_dir,
+                segments=self.segments,
+                video_dir=self._video_out_dir(),
+                audio_dir=self._audio_out_dir(),
+                script_path=self.script_path,
+                video_path=self.video_path,
+                take_sec=float(self.video_tab.take_spin.value()),
+                skip_sec=float(self.video_tab.skip_spin.value()),
+                speed=float(self.voice_tab.speed_combo.currentData() or 1.0),
+                probe_video=False,
+            )
+            QMessageBox.information(
+                self,
+                "Timestamp Tersimpan",
+                f"Manifest tersimpan:\n• {json_path}\n• {txt_path}\n• {summary_path}",
+            )
+        except Exception as exc:
+            msg = log_exception("MainWindow.save_validated_manifest", exc)
+            QMessageBox.critical(self, "Gagal Menyimpan Manifest", f"Tidak bisa menyimpan manifest:\n{msg}")
 
     def save_project(self, silent=False):
         if silent:
@@ -829,18 +888,29 @@ class MainWindow(QMainWindow):
             "script": self.voice_tab.script.toPlainText(),
             "parts": [p.__dict__ for p in self.voice_tab.parts],
         }
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        self.current_project_file = path
-        if not silent:
-            QMessageBox.information(self, "Tersimpan", "Project JIMAT STUDIO berhasil disimpan.")
+        try:
+            write_json_atomic(path, data)
+            self.current_project_file = path
+            if not silent:
+                QMessageBox.information(self, "Tersimpan", "Project JIMAT STUDIO berhasil disimpan.")
+        except Exception as exc:
+            msg = log_exception("MainWindow.save_project", exc)
+            if not silent:
+                QMessageBox.critical(self, "Gagal Menyimpan Project", f"Tidak bisa menyimpan {path}:\n{msg}")
 
     def load_project(self):
         path, _ = QFileDialog.getOpenFileName(self, "Buka Project", "", "Project (*.json)")
         if not path:
             return
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("File project tidak berbentuk JSON object.")
+        except Exception as exc:
+            msg = log_exception("MainWindow.load_project", exc)
+            QMessageBox.critical(self, "Gagal Membuka Project", f"File project korup atau tidak terbaca:\n{msg}")
+            return
         self.current_project_file = path
 
         self.script_path = data.get("script_path", self.script_path)

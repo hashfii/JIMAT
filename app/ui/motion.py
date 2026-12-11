@@ -37,6 +37,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.crash_guard import safe_open_path
+
 PALETTE = {
     "bg": "#121110",
     "surface": "#1A1917",
@@ -927,7 +929,7 @@ class ErrorDetailDialog(QDialog):
 
         if file_path and os.path.exists(file_path):
             open_btn = AnimatedButton("Buka File", icon_name="open", variant="ghost")
-            open_btn.clicked.connect(lambda: os.startfile(file_path))
+            open_btn.clicked.connect(lambda: safe_open_path(file_path, self))
             btns.addWidget(open_btn)
 
         btns.addStretch()

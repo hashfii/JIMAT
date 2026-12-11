@@ -3,8 +3,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from core.crash_guard import log_exception, write_text_atomic
 from core.document_reader import FILE_DIALOG_FILTER, read_document
 from core.video_cutter import extract_frame_thumbnail
 from core.timestamp_engine import (
@@ -145,6 +147,7 @@ class ThumbnailWorker(QObject):
         start_sec: float,
         end_sec: float,
         cache_dir: Path,
+        stop_event: threading.Event | None = None,
     ):
         super().__init__()
         self.request_id = int(request_id)
@@ -152,23 +155,36 @@ class ThumbnailWorker(QObject):
         self.start_sec = float(start_sec)
         self.end_sec = float(end_sec)
         self.cache_dir = Path(cache_dir)
+        self.stop_event = stop_event or threading.Event()
 
     def run(self):
         try:
+            if self.stop_event.is_set():
+                return
             if not self.video_path or not os.path.isfile(self.video_path):
                 self.completed.emit(self.request_id, "", "", "Pilih video input untuk preview frame.")
                 return
             vid_hash = hashlib.sha1(self.video_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
             start_jpg = self.cache_dir / f"{vid_hash}_s_{round(self.start_sec, 1):.1f}_320.jpg"
             end_jpg = self.cache_dir / f"{vid_hash}_e_{round(self.end_sec, 1):.1f}_320.jpg"
-            s_out = extract_frame_thumbnail(self.video_path, self.start_sec, start_jpg, width=320)
-            e_out = extract_frame_thumbnail(self.video_path, self.end_sec, end_jpg, width=320)
+            s_out = extract_frame_thumbnail(
+                self.video_path, self.start_sec, start_jpg, width=320, stop_event=self.stop_event
+            )
+            if self.stop_event.is_set():
+                return
+            e_out = extract_frame_thumbnail(
+                self.video_path, self.end_sec, end_jpg, width=320, stop_event=self.stop_event
+            )
+            if self.stop_event.is_set():
+                return
             self.completed.emit(
                 self.request_id,
                 str(s_out) if s_out else "",
                 str(e_out) if e_out else "",
                 "",
             )
+        except InterruptedError:
+            pass
         except Exception as exc:
             self.completed.emit(self.request_id, "", "", str(exc))
         finally:
@@ -199,9 +215,14 @@ class TimestampTab(QWidget):
         self._undo_stack: list[list[dict]] = []
         self._thumb_thread: QThread | None = None
         self._thumb_worker: ThumbnailWorker | None = None
+        self._thumb_stop_event: threading.Event | None = None
         self._retired_thumb_threads: list[tuple[QThread, ThumbnailWorker]] = []
         self._thumb_request_id: int = 0
         self._thumb_cache_dir = Path(tempfile.gettempdir()) / "jimat_thumb_cache"
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(200)
+        self._preview_timer.timeout.connect(self.preview_selected_segment)
         self.setAcceptDrops(True)
         self._build_ui()
 
@@ -486,19 +507,26 @@ class TimestampTab(QWidget):
             self.thumb_end_label.setText("Belum ada preview")
             self.preview_warning_label.hide()
 
-    def shutdown_background_tasks(self):
+    def shutdown_background_tasks(self) -> list[QThread]:
+        self._preview_timer.stop()
         self._thumb_request_id += 1
+        if self._thumb_stop_event is not None:
+            self._thumb_stop_event.set()
+        dangling: list[QThread] = []
         if self._thumb_thread is not None:
             if self._thumb_thread.isRunning():
                 self._thumb_thread.quit()
-                self._thumb_thread.wait(1500)
+                if not self._thumb_thread.wait(1500):
+                    dangling.append(self._thumb_thread)
             self._thumb_thread = None
             self._thumb_worker = None
         for thread, _worker in list(self._retired_thumb_threads):
             if thread.isRunning():
                 thread.quit()
-                thread.wait(1500)
+                if not thread.wait(1500):
+                    dangling.append(thread)
         self._retired_thumb_threads.clear()
+        return dangling
 
     def _update_preview_warning(self, seg: TimestampSegment | None):
         if seg is not None and seg.cut_mode == "full" and 0.0 < seg.duration_seconds < 5.0:
@@ -510,7 +538,10 @@ class TimestampTab(QWidget):
     def _on_table_selection_changed(self):
         if self._updating_table:
             return
-        self.preview_selected_segment()
+        row = self.table.currentRow()
+        seg = self.segments[row] if 0 <= row < len(self.segments) else None
+        self._update_preview_warning(seg)
+        self._preview_timer.start()
 
     def preview_selected_segment(self):
         row = self.table.currentRow()
@@ -542,6 +573,8 @@ class TimestampTab(QWidget):
         req_id = self._thumb_request_id
         self.preview_info_label.setText(f"Memuat preview {seg.file_stem}...")
 
+        if self._thumb_stop_event is not None:
+            self._thumb_stop_event.set()
         if self._thumb_thread is not None:
             old_thread = self._thumb_thread
             old_worker = self._thumb_worker
@@ -557,6 +590,8 @@ class TimestampTab(QWidget):
             self._thumb_thread = None
             self._thumb_worker = None
 
+        stop_ev = threading.Event()
+        self._thumb_stop_event = stop_ev
         thread = QThread()
         worker = ThumbnailWorker(
             request_id=req_id,
@@ -564,6 +599,7 @@ class TimestampTab(QWidget):
             start_sec=s_sec,
             end_sec=e_sec,
             cache_dir=self._thumb_cache_dir,
+            stop_event=stop_ev,
         )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -731,16 +767,20 @@ class TimestampTab(QWidget):
         if not path:
             return
         ext = Path(path).suffix.lower()
-        if ext == ".srt" or ("srt" in selected_filter.lower() and not ext):
-            Path(path).write_text(export_segments_srt(self.segments), encoding="utf-8")
-        elif ext == ".csv" or ("csv" in selected_filter.lower() and not ext):
-            Path(path).write_text(export_segments_csv(self.segments), encoding="utf-8-sig")
-        elif ext == ".json" or ("json" in selected_filter.lower() and not ext):
-            payload = [s.to_dict() for s in self.segments]
-            Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        else:
-            Path(path).write_text(format_manifest_txt(self.segments), encoding="utf-8")
-        QMessageBox.information(self, "Export Berhasil", f"Timestamp diekspor ke:\n{path}")
+        try:
+            if ext == ".srt" or ("srt" in selected_filter.lower() and not ext):
+                write_text_atomic(path, export_segments_srt(self.segments), encoding="utf-8")
+            elif ext == ".csv" or ("csv" in selected_filter.lower() and not ext):
+                write_text_atomic(path, export_segments_csv(self.segments), encoding="utf-8-sig")
+            elif ext == ".json" or ("json" in selected_filter.lower() and not ext):
+                payload = [s.to_dict() for s in self.segments]
+                write_text_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            else:
+                write_text_atomic(path, format_manifest_txt(self.segments), encoding="utf-8")
+            QMessageBox.information(self, "Export Berhasil", f"Timestamp diekspor ke:\n{path}")
+        except Exception as exc:
+            msg = log_exception("TimestampTab.export_timestamps", exc)
+            QMessageBox.critical(self, "Gagal Export", f"Tidak dapat menyimpan file ke {path}:\n{msg}")
 
     def add_row(self):
         self._push_undo()

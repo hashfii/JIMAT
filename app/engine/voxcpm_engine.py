@@ -1,7 +1,9 @@
 from contextlib import nullcontext
 import inspect
+import os
 from pathlib import Path
 import re
+import tempfile
 import time
 import numpy as np
 import soundfile as sf
@@ -553,7 +555,20 @@ class VoxCPMEngine:
             )
 
         if output_wav:
-            sf.write(output_wav, wav, sr)
+            out_path = Path(output_wav)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.stem}_", suffix=".tmp.wav", dir=str(out_path.parent))
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                sf.write(str(tmp_path), wav, sr, subtype="PCM_16", format="WAV")
+                os.replace(tmp_path, out_path)
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
         if progress_cb is not None:
             progress_cb(100)
         return wav

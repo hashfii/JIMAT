@@ -195,6 +195,19 @@ Jika ingin menjalankan ekstraksi timestamp atau pemotongan video tanpa membuka G
 
 ## 7. Update Logs
 
+### v4.7 (2026-12-12)
+- **Stabilisasi & Anti-Crash (Paket 1)**:
+  - Menambahkan `app/core/crash_guard.py` dengan global crash logger (`app/logs/jimat_crash.log` via `RotatingFileHandler` 2MBx3, `sys.excepthook`, `threading.excepthook`, dan `faulthandler`), guard startup di `app/app.py`, serta helper `safe_open_path()`.
+  - Atomic file writes (`write_text_atomic`, `write_json_atomic`, dan temp-file + `os.replace`) di seluruh output penting: segmen MP4 (`video_cutter.py`), segmen WAV (`voxcpm_engine.py`, `draft_tts_engine.py`, `voice_tab.py`), manifest timestamp (`timestamp_engine.py`), save project (`main_window.py`), serta export CapCut CSV/SRT/MD (`capcut_packager.py`).
+  - Integritas `load_manifest()`, penghindaran drift presisi durasi (`video_duration_exact`/`vo_duration_exact`) pada SRT, Master VO, dan Rough-Cut Preview, serta sinkronisasi `clip_cursor` saat ada klip yang hilang di `render_rough_cut_preview()`.
+  - Perbaikan file-lock `MiniAudioPlayer` Windows (`release_if_matching()` sebelum overwrite WAV), validasi `part.output` + file existence sebelum preview/open WAV, race-safe worker cleanup, penutupan jendela yang aman (`closeEvent` confirmation + retention thread yang belum berhenti), serta FFmpeg `-progress pipe:1` stall watchdog (`stall_timeout_sec`) dan fast cancel (`_CombinedStop` + `cancel_futures=True`).
+- **Performa & Efisiensi Memori (Paket 2)**:
+  - Streaming disk writer pada `export_master_vo_track()` dan per-slot streaming mix pada `render_rough_cut_preview()` (<15 MB RAM), `MasterVOWorker` background `QThread` agar UI tetap responsif, serta lazy refresh `CapCutTab`, diff-check rebuild kartu `VoiceTab`, dan debounce seleksi `TimestampTab`/`MainWindow`.
+  - Pre-index folder audio sekali per refresh + binary search langkah skip 0.5s pada Auto-Fit (`compute_autofit_take_skip`), paralelisasi `ffprobe` (`ThreadPoolExecutor`) di CapCut packager, paralelisasi normalisasi klip Rough-Cut, batch Edge-TTS paralel (`Semaphore(3)`) + timeout 25s (SAPI timeout 60s), serta LRU `OrderedDict` cache (`_PROBE_CACHE`, `_CROP_CACHE`, `_THUMB_CACHE`, `_WAV_DUR_CACHE`) dan pruning cache disk (`_ref_cache`, `_thumb_cache`) plus `BELOW_NORMAL_PRIORITY_CLASS` pada proses FFmpeg background.
+- **Kualitas & Hardening Edge-Case (Paket 3)**:
+  - Sampling multi-titik + union bounding box pada `detect_crop_box()` (menghindari false crop pada intro gelap/hitam).
+  - Pengucapan digit per-angka untuk kode dengan leading-zero di `text_normalizer.py` (mis. `"007"` -> `"nol nol tujuh"`, `"045"` -> `"nol empat lima"`, sementara `"2026"` tetap angka penuh).
+
 ### v4.6 (2026-12-11)
 - **Perbaikan Bug & Celah Tersembunyi**:
   - **Voice Over Regenerate & Edit Aman**: Mengedit teks part pada Tab Voice Over kini mereset status part ke `MENUNGGU` secara otomatis tanpa memunculkan popup `Save File` di setiap edit, serta konfirmasi ulang sebelum menimpa `.wav` yang sudah `SELESAI`.

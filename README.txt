@@ -260,6 +260,43 @@ LANGKAH 6 - EDITING FINAL DI CAPCUT
 7. UPDATE LOGS
 ================================================================================
 
+[v4.7] - 2026-12-12
+- Stabilisasi & Anti-Crash (Paket 1):
+  - Menambahkan app\core\crash_guard.py dengan global crash logger
+    (app\logs\jimat_crash.log via RotatingFileHandler 2MBx3, sys.excepthook,
+    threading.excepthook, dan faulthandler), startup crash dialog guard di
+    app\app.py, serta helper safe_open_path().
+  - Atomic file writes (write_text_atomic, write_json_atomic, dan temp file +
+    os.replace) di seluruh output penting: segmen MP4 (video_cutter.py),
+    segmen WAV (voxcpm_engine.py, draft_tts_engine.py, voice_tab.py), manifest
+    timestamp (timestamp_engine.py), save project (main_window.py), dan export
+    CapCut CSV/SRT/MD (capcut_packager.py).
+  - Validasi integritas load_manifest(), penghindaran drift presisi durasi
+    (video_duration_exact / vo_duration_exact) pada SRT, Master VO, &
+    Rough-Cut, serta sinkronisasi clip_cursor saat ada klip hilang pada
+    render_rough_cut_preview().
+  - Perbaikan file-lock MiniAudioPlayer Windows (release_if_matching() sebelum
+    overwrite WAV), validasi part.output + file existence sebelum preview/open
+    WAV, race-safe worker cleanup, closeEvent confirmation + retention thread
+    yang belum berhenti, serta FFmpeg -progress pipe:1 stall watchdog
+    (stall_timeout_sec) dan pembatalan cepat (_CombinedStop + cancel_futures).
+- Performa & Efisiensi Memori (Paket 2):
+  - Streaming disk writer pada export_master_vo_track() dan streaming per-slot
+    mix pada render_rough_cut_preview() (<15 MB RAM), MasterVOWorker
+    background QThread agar UI tetap responsif, lazy refresh CapCutTab,
+    diff-check rebuild kartu VoiceTab, & debounce seleksi TimestampTab/MainWindow.
+  - Pre-index folder audio sekali per refresh + binary search langkah skip 0.5s
+    pada Auto-Fit (compute_autofit_take_skip), paralelisasi ffprobe CapCut,
+    paralelisasi normalisasi klip Rough-Cut, batch Edge-TTS paralel + timeout,
+    LRU OrderedDict cache & pruning cache disk (_ref_cache, _thumb_cache), serta
+    BELOW_NORMAL_PRIORITY_CLASS pada proses FFmpeg background.
+- Kualitas & Hardening Edge-Case (Paket 3):
+  - Sampling multi-titik + union bounding box pada detect_crop_box() untuk
+    menghindari salah crop pada video dengan intro gelap/hitam.
+  - Pengucapan digit per-angka untuk kode berawalan nol di text_normalizer.py
+    (mis. "007" -> "nol nol tujuh", "045" -> "nol empat lima", sedangkan
+    "2026" tetap dibaca penuh).
+
 [v4.6] - 2026-12-11
 - Perbaikan Bug & Celah Tersembunyi:
   - Voice Over: edit teks part mereset status ke MENUNGGU tanpa popup Save File

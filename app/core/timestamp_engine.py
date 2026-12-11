@@ -20,6 +20,7 @@ from core.asset_loader import (
     list_video_files,
     load_script_with_format,
 )
+from core.crash_guard import write_json_atomic, write_text_atomic
 
 TIMESTAMP_RE = re.compile(r"\[(?:(\d{1,3}):)?(\d{1,2}):(\d{2})(?:[.,](\d+))?\]")
 COLON_TS_BODY = r"(?:(\d{1,3}):)?(\d{1,2}):(\d{2})(?:[.,](\d+))?"
@@ -1448,8 +1449,8 @@ def save_manifest(
         "warnings": [asdict(w) for w in validation.warnings],
         "segments": [s.to_dict() for s in segments],
     }
-    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    txt_path.write_text(format_manifest_txt(segments), encoding="utf-8")
+    write_json_atomic(json_path, payload)
+    write_text_atomic(txt_path, format_manifest_txt(segments), encoding="utf-8")
     return json_path, txt_path
 
 
@@ -1457,7 +1458,12 @@ def load_manifest(manifest_path: str | Path) -> dict:
     """Load timestamps_validated.json and deserialize segments."""
     p = Path(manifest_path)
     data = json.loads(p.read_text(encoding="utf-8"))
-    data["segments"] = [TimestampSegment.from_dict(item) for item in data.get("segments", [])]
+    if not isinstance(data, dict):
+        raise ValueError(f"Format manifest tidak valid di {p.name}.")
+    raw_segs = data.get("segments", [])
+    if not isinstance(raw_segs, list):
+        raise ValueError(f"Daftar segmen manifest rusak di {p.name}.")
+    data["segments"] = [TimestampSegment.from_dict(item) for item in raw_segs if isinstance(item, dict)]
     return data
 
 

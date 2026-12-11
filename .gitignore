@@ -9,6 +9,7 @@ app/.venv/
 02_OUTPUT_CAPCUT/*
 !02_OUTPUT_CAPCUT/.gitkeep
 app/outputs/
+app/logs/
 app/.jimat_settings.json
 app/.jimat_glossary.json
 _ref_cache/

@@ -1,8 +1,9 @@
 import os
 from pathlib import Path
 import re
-import subprocess
+import threading
 
+from core.crash_guard import prune_directory_cache
 from core.document_reader import (
     SUPPORTED_DOCUMENT_EXTENSIONS,
     read_document,
@@ -124,8 +125,12 @@ def prepare_clean_voice_reference(
     src_path: str | Path,
     cache_dir: str | Path | None = None,
     clean_audio: bool = True,
+    stop_event: threading.Event | None = None,
 ) -> Path:
     """Convert any supported audio/video reference into a cached 48 kHz mono pcm_s16le WAV."""
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError("Proses dihentikan.")
+
     src = Path(src_path)
     if not src.is_file():
         raise FileNotFoundError(f"File voice reference tidak ditemukan: {src}")
@@ -140,7 +145,7 @@ def prepare_clean_voice_reference(
     if out_wav.is_file() and out_wav.stat().st_size > 256:
         return out_wav
 
-    from core.video_cutter import find_ffmpeg
+    from core.video_cutter import _run_ffmpeg, find_ffmpeg
 
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -150,8 +155,7 @@ def prepare_clean_voice_reference(
             f"FFmpeg tidak ditemukan untuk mengonversi voice reference '{src.name}' ke WAV."
         )
 
-    subproc_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    tmp_wav = out_wav.with_suffix(".tmp.wav")
+    tmp_wav = out_wav.with_name(f".{out_wav.stem}.tmp.wav")
 
     def _run_convert(with_clean_filter: bool) -> bool:
         cmd = [
@@ -174,14 +178,10 @@ def prepare_clean_voice_reference(
             ])
         cmd.extend(["-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(tmp_wav)])
         try:
-            proc = subprocess.run(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=subproc_flags,
-                timeout=120,
-            )
-            return proc.returncode == 0 and tmp_wav.is_file() and tmp_wav.stat().st_size > 256
+            _run_ffmpeg(cmd, stop_event=stop_event, stall_timeout_sec=90.0)
+            return tmp_wav.is_file() and tmp_wav.stat().st_size > 256
+        except InterruptedError:
+            raise
         except Exception:
             return False
 
@@ -198,6 +198,7 @@ def prepare_clean_voice_reference(
             ok = _run_convert(False)
         if ok:
             os.replace(tmp_wav, out_wav)
+            prune_directory_cache(ref_cache_dir, max_files=30, pattern="*.wav")
             return out_wav
     finally:
         if tmp_wav.exists():

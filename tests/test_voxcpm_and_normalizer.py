@@ -137,6 +137,27 @@ class TestVoxCPMAndNormalizer(unittest.TestCase):
                 self.assertTrue(out_wav.is_file())
                 self.assertGreater(wav.size, int(sr * 0.9))
 
+            # Parallel Edge-TTS batch + per-chunk fallback when one chunk fails
+            eng2 = DraftTTSEngine(voice="id-ID-ArdiNeural")
+            eng2.load()
+            with patch("engine.draft_tts_engine.edge_tts", object()), \
+                 patch.object(eng2, "_synthesize_edge_tts_batch", return_value=[synth_speech, None]) as mock_batch, \
+                 patch.object(eng2, "_synthesize_chunk", return_value=synth_speech) as mock_chunk_fb:
+                wav2 = eng2.generate("Kalimat satu [PAUSE:0.2] Kalimat dua", output_wav=str(out_wav))
+                mock_batch.assert_called_once()
+                mock_chunk_fb.assert_called_once()
+                self.assertGreater(wav2.size, int(sr * 0.9))
+
+    def test_normalize_leading_zero_codes(self):
+        from core.text_normalizer import normalize_indonesian_tts
+
+        out_007 = normalize_indonesian_tts("Agen 007 beraksi.")
+        self.assertIn("nol nol tujuh", out_007.lower())
+
+        out_045 = normalize_indonesian_tts("kode 045 tahun 2026")
+        self.assertIn("nol empat lima", out_045.lower())
+        self.assertIn("dua ribu dua puluh enam", out_045.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

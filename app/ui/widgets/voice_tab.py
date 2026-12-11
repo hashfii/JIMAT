@@ -3,6 +3,7 @@ from pathlib import Path
 import random
 import re
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -27,9 +28,10 @@ from PySide6.QtWidgets import (
 )
 
 from core.asset_loader import prepare_clean_voice_reference
+from core.crash_guard import safe_open_path
 from core.text_normalizer import load_glossary, save_glossary
 from core.timestamp_engine import TimestampSegment, clean_narration
-from core.video_cutter import find_ffmpeg
+from core.video_cutter import _run_ffmpeg, find_ffmpeg
 from ui.motion import (
     PALETTE,
     AnimatedButton,
@@ -206,8 +208,15 @@ def _build_atempo_filters(rate: float) -> list[str]:
     return factors
 
 
-def postprocess_audio_file(wav_path: str, speed: float = 1.0, normalize_lufs: bool = True) -> None:
-    """Apply pitch-preserving speed + EBU R128 -16 LUFS normalization in one single FFmpeg pass."""
+def postprocess_audio_file(
+    wav_path: str,
+    speed: float = 1.0,
+    normalize_lufs: bool = True,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Apply pitch-preserving speed + EBU R128 -16 LUFS normalization in one atomic FFmpeg pass."""
+    if stop_event is not None and stop_event.is_set():
+        raise InterruptedError("Generate VO dihentikan.")
     need_speed = abs(float(speed) - 1.0) >= 1e-6
     if not need_speed and not normalize_lufs:
         return
@@ -222,23 +231,23 @@ def postprocess_audio_file(wav_path: str, speed: float = 1.0, normalize_lufs: bo
     if ffmpeg and filters:
         tmp_wav = wav_path + ".post.tmp.wav"
         try:
-            proc = subprocess.run(
+            _run_ffmpeg(
                 [
-                    ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error",
+                    ffmpeg, "-y",
                     "-i", wav_path,
                     "-filter:a", ",".join(filters),
                     "-ar", "48000",
                     "-c:a", "pcm_s16le",
                     tmp_wav,
                 ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=_SUBPROCESS_FLAGS,
-                timeout=90,
+                stop_event=stop_event,
+                stall_timeout_sec=90.0,
             )
-            if proc.returncode == 0 and os.path.isfile(tmp_wav) and os.path.getsize(tmp_wav) > 0:
+            if os.path.isfile(tmp_wav) and os.path.getsize(tmp_wav) > 0:
                 os.replace(tmp_wav, wav_path)
                 return
+        except InterruptedError:
+            raise
         except Exception:
             pass
         finally:
@@ -248,7 +257,7 @@ def postprocess_audio_file(wav_path: str, speed: float = 1.0, normalize_lufs: bo
                 except OSError:
                     pass
 
-    # Fallback pure-Python postprocess when FFmpeg is unavailable
+    # Fallback pure-Python postprocess (atomic replace)
     import numpy as np
     import soundfile as sf
 
@@ -266,7 +275,18 @@ def postprocess_audio_file(wav_path: str, speed: float = 1.0, normalize_lufs: bo
             target_rms = 10.0 ** (-18.0 / 20.0)
             gain = min(target_rms / rms, 0.85 / max(float(np.max(np.abs(audio))), 1e-6))
             audio = audio * gain
-    sf.write(wav_path, audio.astype("float32"), sr)
+    p = Path(wav_path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{p.stem}_", suffix=".tmp.wav", dir=str(p.parent))
+    os.close(fd)
+    try:
+        sf.write(tmp_name, audio.astype("float32"), sr, subtype="PCM_16", format="WAV")
+        os.replace(tmp_name, wav_path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.remove(tmp_name)
+            except OSError:
+                pass
 
 
 class GenerationWorker(QObject):
@@ -344,7 +364,11 @@ class GenerationWorker(QObject):
             raise RuntimeError("Ultimate Cloning aktif, jadi transcript reference wajib diisi.")
         if not self._effective_reference_path:
             self._effective_reference_path = str(
-                prepare_clean_voice_reference(self.reference_path, clean_audio=self.clean_reference)
+                prepare_clean_voice_reference(
+                    self.reference_path,
+                    clean_audio=self.clean_reference,
+                    stop_event=self.stop_event,
+                )
             )
         if self.engine is None:
             self.engine = VoxCPMEngine()
@@ -394,7 +418,12 @@ class GenerationWorker(QObject):
                 stop_event=self.stop_event,
                 progress_cb=lambda pct, p=part: self.part_progress.emit(p, pct),
             )
-            postprocess_audio_file(out_path, speed=self.speed, normalize_lufs=self.normalize_lufs)
+            postprocess_audio_file(
+                out_path,
+                speed=self.speed,
+                normalize_lufs=self.normalize_lufs,
+                stop_event=self.stop_event,
+            )
             try:
                 import torch
 
@@ -497,7 +526,11 @@ class VoiceTestWorker(QObject):
                 if VoxCPMEngine is None:
                     raise RuntimeError("VoxCPM engine tidak bisa diimport.")
                 effective_ref = str(
-                    prepare_clean_voice_reference(self.reference_path, clean_audio=self.clean_reference)
+                    prepare_clean_voice_reference(
+                        self.reference_path,
+                        clean_audio=self.clean_reference,
+                        stop_event=self.stop_event,
+                    )
                 )
                 if self.engine is None:
                     self.engine = VoxCPMEngine()
@@ -526,7 +559,12 @@ class VoiceTestWorker(QObject):
                 glossary=self.glossary,
                 stop_event=self.stop_event,
             )
-            postprocess_audio_file(self.out_wav, speed=self.speed, normalize_lufs=self.normalize_lufs)
+            postprocess_audio_file(
+                self.out_wav,
+                speed=self.speed,
+                normalize_lufs=self.normalize_lufs,
+                stop_event=self.stop_event,
+            )
             self.succeeded.emit(self.out_wav)
         except InterruptedError:
             pass
@@ -610,7 +648,7 @@ class MiniAudioPlayer(QFrame):
         self.track_label.setText(label or os.path.basename(path))
         self.track_label.setStyleSheet(f"color:{PALETTE['text']}; font-weight:600;")
         if self._player is None:
-            os.startfile(path)
+            safe_open_path(path, self)
             return
         self.play_btn.setEnabled(True)
         self.stop_btn.setEnabled(True)
@@ -633,9 +671,22 @@ class MiniAudioPlayer(QFrame):
             self._player.setPosition(0)
 
     def clear_source(self):
+        self._current_path = ""
         if self._player is not None:
             self._player.stop()
             self._player.setSource(QUrl())
+
+    def release_if_matching(self, path_or_dir: str) -> None:
+        """Stop playback and clear source lock if currently loaded track matches file or sits under dir."""
+        if not self._current_path or not path_or_dir:
+            return
+        try:
+            cur = os.path.normcase(os.path.abspath(self._current_path))
+            tgt = os.path.normcase(os.path.abspath(path_or_dir))
+            if cur == tgt or (os.path.isdir(path_or_dir) and os.path.commonpath([cur, tgt]) == tgt):
+                self.clear_source()
+        except Exception:
+            self.clear_source()
 
     def _start_seek(self):
         self._seeking = True
@@ -1177,6 +1228,9 @@ class VoiceTab(QWidget):
         self.player_bar.load_and_play(self.reference_path, f"Reference: {os.path.basename(self.reference_path)}")
 
     def play_part_wav(self, part):
+        if not part.output:
+            QMessageBox.information(self, "Belum ada WAV", "WAV untuk Part ini belum tersedia.")
+            return
         path = part.output if os.path.isabs(part.output) else os.path.join(self.output_dir, part.output)
         if path and os.path.isfile(path):
             self.player_bar.load_and_play(path, f"{part.label}: {os.path.basename(path)}")
@@ -1242,9 +1296,18 @@ class VoiceTab(QWidget):
                     part.error = old.error
                 new_parts.append(part)
 
+        old_sig = [(p.file_stem, p.text, p.start, p.end, p.status, p.output) for p in self.parts]
         self.parts = new_parts
         self._sync_existing_wavs()
-        self.refresh_cards()
+        new_sig = [(p.file_stem, p.text, p.start, p.end, p.status, p.output) for p in self.parts]
+        if old_sig == new_sig and len(self._cards_by_stem) == len(self.parts):
+            for p in self.parts:
+                card = self._cards_by_stem.get(p.file_stem)
+                if card is not None:
+                    card.part = p
+            self.update_overview()
+        else:
+            self.refresh_cards()
         self.vo_updated.emit()
 
         if not silent:
@@ -1321,9 +1384,12 @@ class VoiceTab(QWidget):
             self.vo_updated.emit()
 
     def open_wav(self, part):
+        if not part.output:
+            QMessageBox.information(self, "Belum ada WAV", "WAV untuk Part ini belum tersedia.")
+            return
         path = part.output if os.path.isabs(part.output) else os.path.join(self.output_dir, part.output)
-        if path and os.path.exists(path):
-            os.startfile(path)
+        if path and os.path.isfile(path):
+            safe_open_path(path, self)
         else:
             QMessageBox.information(self, "Belum ada WAV", "WAV untuk Part ini belum tersedia.")
 
@@ -1385,6 +1451,7 @@ class VoiceTab(QWidget):
             or os.getcwd()
         )
         preview_wav = os.path.join(out_dir, "_voice_test_preview.wav")
+        self.player_bar.release_if_matching(preview_wav)
         self.stop_event.clear()
         self.test_voice_btn.setEnabled(False)
         self.test_voice_btn.setText("Mengetes...")
@@ -1393,8 +1460,8 @@ class VoiceTab(QWidget):
         tts_mode = self._tts_mode()
         raw_seed = int(self.seed_spin.value())
         test_seed = None if raw_seed < 0 else raw_seed
-        self._test_thread = QThread()
-        self._test_worker = VoiceTestWorker(
+        thread = QThread()
+        worker = VoiceTestWorker(
             reference_path=self.reference_path,
             reference_transcript=self.transcript.toPlainText(),
             ultimate_clone=self.ultimate_clone.isChecked(),
@@ -1412,16 +1479,18 @@ class VoiceTab(QWidget):
             tts_mode=tts_mode,
             engine=(self.shared_engine if tts_mode == "voxcpm" else None),
         )
-        self._test_worker.moveToThread(self._test_thread)
-        self._test_thread.started.connect(self._test_worker.run)
-        self._test_worker.engine_loading.connect(self._on_engine_loading)
-        self._test_worker.engine_loaded.connect(self._on_engine_loaded)
-        self._test_worker.succeeded.connect(self._on_test_succeeded)
-        self._test_worker.failed.connect(self._on_worker_fatal)
-        self._test_worker.finished.connect(self._on_test_finished)
-        self._test_worker.finished.connect(self._test_thread.quit)
-        self._test_thread.finished.connect(self._cleanup_test_worker)
-        self._test_thread.start()
+        self._test_thread = thread
+        self._test_worker = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.engine_loading.connect(self._on_engine_loading)
+        worker.engine_loaded.connect(self._on_engine_loaded)
+        worker.succeeded.connect(self._on_test_succeeded)
+        worker.failed.connect(self._on_worker_fatal)
+        worker.finished.connect(self._on_test_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(lambda t=thread, w=worker: self._cleanup_test_worker(t, w))
+        thread.start()
 
     def _on_test_succeeded(self, wav_path: str):
         self.player_bar.load_and_play(wav_path, "Preview Test Suara (1 Kalimat)")
@@ -1431,13 +1500,16 @@ class VoiceTab(QWidget):
         self.test_voice_btn.setText("Test Suara (1 Kalimat)")
         self.generate_all_btn.setEnabled(True)
 
-    def _cleanup_test_worker(self):
-        if self._test_thread is not None:
-            self._test_thread.deleteLater()
-        if self._test_worker is not None:
-            self._test_worker.deleteLater()
-        self._test_thread = None
-        self._test_worker = None
+    def _cleanup_test_worker(self, thread: QThread | None = None, worker: VoiceTestWorker | None = None):
+        t = thread or self._test_thread
+        w = worker or self._test_worker
+        if t is not None:
+            t.deleteLater()
+        if w is not None:
+            w.deleteLater()
+        if thread is None or self._test_thread is thread:
+            self._test_thread = None
+            self._test_worker = None
 
     def generate_one(self, part):
         if self._is_generation_running():
@@ -1499,9 +1571,14 @@ class VoiceTab(QWidget):
         else:
             seed_val = raw_seed
 
+        if single_part is not None and single_part.output:
+            self.player_bar.release_if_matching(single_part.output)
+        elif self.output_dir:
+            self.player_bar.release_if_matching(self.output_dir)
+
         tts_mode = self._tts_mode()
-        self.worker_thread = QThread()
-        self.worker = GenerationWorker(
+        thread = QThread()
+        worker = GenerationWorker(
             parts=self.parts,
             reference_path=self.reference_path,
             reference_transcript=self.transcript.toPlainText(),
@@ -1523,19 +1600,21 @@ class VoiceTab(QWidget):
             tts_mode=tts_mode,
             engine=(self.shared_engine if tts_mode == "voxcpm" else None),
         )
-        self.worker.moveToThread(self.worker_thread)
-        self.worker_thread.started.connect(self.worker.run)
-        self.worker.part_updated.connect(self._on_worker_part_update)
-        self.worker.part_progress.connect(self._on_worker_part_progress)
-        self.worker.engine_loading.connect(self._on_engine_loading)
-        self.worker.engine_loaded.connect(self._on_engine_loaded)
-        self.worker.fatal.connect(self._on_worker_fatal)
-        self.worker.finished.connect(self._on_worker_finished)
-        self.worker.finished.connect(self.worker_thread.quit)
-        self.worker_thread.finished.connect(self._cleanup_worker)
+        self.worker_thread = thread
+        self.worker = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.part_updated.connect(self._on_worker_part_update)
+        worker.part_progress.connect(self._on_worker_part_progress)
+        worker.engine_loading.connect(self._on_engine_loading)
+        worker.engine_loaded.connect(self._on_engine_loaded)
+        worker.fatal.connect(self._on_worker_fatal)
+        worker.finished.connect(self._on_worker_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(lambda t=thread, w=worker: self._cleanup_worker(t, w))
         self._set_generation_ui(True)
         self.update_overview()
-        self.worker_thread.start()
+        thread.start()
 
     def _on_engine_loading(self):
         mode = self._tts_mode()
@@ -1599,26 +1678,33 @@ class VoiceTab(QWidget):
         self.update_overview()
         self.vo_updated.emit()
 
-    def _cleanup_worker(self):
-        if self.worker_thread is not None:
-            self.worker_thread.deleteLater()
-        if self.worker is not None:
-            self.worker.deleteLater()
-        self.worker_thread = None
-        self.worker = None
-        self.pause_event.clear()
-        self.stop_event.clear()
+    def _cleanup_worker(self, thread: QThread | None = None, worker: GenerationWorker | None = None):
+        t = thread or self.worker_thread
+        w = worker or self.worker
+        if t is not None:
+            t.deleteLater()
+        if w is not None:
+            w.deleteLater()
+        if thread is None or self.worker_thread is thread:
+            self.worker_thread = None
+            self.worker = None
+            self.pause_event.clear()
+            self.stop_event.clear()
 
-    def shutdown_background_tasks(self):
+    def shutdown_background_tasks(self) -> list[QThread]:
         self.stop_event.set()
         self.pause_event.clear()
         self.player_bar.clear_source()
+        dangling: list[QThread] = []
         if self.worker_thread is not None and self.worker_thread.isRunning():
             self.worker_thread.quit()
-            self.worker_thread.wait(3000)
+            if not self.worker_thread.wait(3000):
+                dangling.append(self.worker_thread)
         if self._test_thread is not None and self._test_thread.isRunning():
             self._test_thread.quit()
-            self._test_thread.wait(2500)
+            if not self._test_thread.wait(2500):
+                dangling.append(self._test_thread)
+        return dangling
 
     def toggle_pause(self):
         if not (self.worker_thread is not None and self.worker_thread.isRunning()):

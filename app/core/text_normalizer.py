@@ -216,9 +216,14 @@ def _normalize_speech_segment(text: str, glossary: dict[str, str] | None = None)
         frac = m.group(2)
         return f"{_int_to_indonesian_words(whole)} koma {_fraction_to_words(frac)}"
 
+    def _integer_token_to_words(tok: str) -> str:
+        if len(tok) >= 2 and tok.startswith("0"):
+            return " ".join(_DIGIT_WORDS[int(ch)] for ch in tok)
+        return _int_to_indonesian_words(int(tok))
+
     out = _THOUSAND_DOT_DEC_RE.sub(_thousand_dot_sub, out)
     out = _DECIMAL_RE.sub(_decimal_sub, out)
-    out = _INTEGER_RE.sub(lambda m: _int_to_indonesian_words(int(m.group(1))), out)
+    out = _INTEGER_RE.sub(lambda m: _integer_token_to_words(m.group(1)), out)
     return re.sub(r" {2,}", " ", out)
 
 

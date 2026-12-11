@@ -23,8 +23,61 @@ from core.capcut_packager import (
     write_capcut_srt,
     write_capcut_summary,
 )
+from core.crash_guard import log_exception, safe_open_path
 from core.timestamp_engine import TimestampSegment
-from ui.motion import PALETTE, AnimatedButton, AnimatedProgressBar, monospace_font
+from ui.motion import (
+    PALETTE,
+    AnimatedButton,
+    AnimatedProgressBar,
+    ErrorDetailDialog,
+    monospace_font,
+)
+
+
+class MasterVOWorker(QObject):
+    """Background worker to build CAPCUT_MASTER_VO.wav without freezing GUI."""
+
+    succeeded = Signal(str, dict)
+    failed = Signal(str)
+    finished = Signal()
+
+    def __init__(
+        self,
+        project_dir: str,
+        segments: list[TimestampSegment],
+        video_dir: str,
+        audio_dir: str,
+        take_sec: float = 3.0,
+        skip_sec: float = 10.0,
+        speed: float = 1.0,
+    ):
+        super().__init__()
+        self.project_dir = project_dir
+        self.segments = list(segments)
+        self.video_dir = video_dir
+        self.audio_dir = audio_dir
+        self.take_sec = float(take_sec)
+        self.skip_sec = float(skip_sec)
+        self.speed = float(speed)
+
+    def run(self):
+        try:
+            wav_path, stats = export_master_vo_track(
+                project_dir=self.project_dir,
+                segments=self.segments,
+                video_dir=self.video_dir,
+                audio_dir=self.audio_dir,
+                take_sec=self.take_sec,
+                skip_sec=self.skip_sec,
+                speed=self.speed,
+                probe_video=True,
+            )
+            self.succeeded.emit(str(wav_path), stats)
+        except Exception as exc:
+            log_exception("CapCutTab.MasterVOWorker", exc)
+            self.failed.emit(str(exc))
+        finally:
+            self.finished.emit()
 
 
 class RoughCutWorker(QObject):
@@ -98,6 +151,9 @@ class CapCutTab(QWidget):
         self.encoder: str = "auto"
         self._rough_thread: QThread | None = None
         self._rough_worker: RoughCutWorker | None = None
+        self._master_thread: QThread | None = None
+        self._master_worker: MasterVOWorker | None = None
+        self._table_dirty: bool = False
         self._stop_event = threading.Event()
         self._build_ui()
 
@@ -223,6 +279,12 @@ class CapCutTab(QWidget):
         cl.addWidget(steps_lbl)
         root.addWidget(checklist)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._table_dirty:
+            self._table_dirty = False
+            self.refresh_table()
+
     def set_context(
         self,
         segments: list[TimestampSegment],
@@ -247,7 +309,11 @@ class CapCutTab(QWidget):
         self.speed = float(speed)
         self.encoder = str(encoder or "auto")
         self.path_label.setText(f"Folder: {project_dir}")
-        self.refresh_table()
+        if self.isVisible():
+            self._table_dirty = False
+            self.refresh_table()
+        else:
+            self._table_dirty = True
 
     def refresh_table(self):
         if not self.project_dir:
@@ -343,67 +409,88 @@ class CapCutTab(QWidget):
     def generate_summary_file(self):
         if not self.project_dir:
             return
-        summary_path = write_capcut_summary(
-            project_dir=self.project_dir,
-            segments=self.segments,
-            video_dir=self.video_dir,
-            audio_dir=self.audio_dir,
-            script_path=self.script_path,
-            video_path=self.video_path,
-            take_sec=self.take_sec,
-            skip_sec=self.skip_sec,
-            speed=self.speed,
-            probe_video=True,
-        )
-        self.refresh_table()
-        QMessageBox.information(
-            self,
-            "Summary Tersimpan",
-            f"CAPCUT_SUMMARY.md berhasil dibuat:\n{summary_path}",
-        )
+        try:
+            summary_path = write_capcut_summary(
+                project_dir=self.project_dir,
+                segments=self.segments,
+                video_dir=self.video_dir,
+                audio_dir=self.audio_dir,
+                script_path=self.script_path,
+                video_path=self.video_path,
+                take_sec=self.take_sec,
+                skip_sec=self.skip_sec,
+                speed=self.speed,
+                probe_video=True,
+            )
+            self.refresh_table()
+            QMessageBox.information(
+                self,
+                "Summary Tersimpan",
+                f"CAPCUT_SUMMARY.md berhasil dibuat:\n{summary_path}",
+            )
+        except Exception as exc:
+            msg = log_exception("CapCutTab.generate_summary_file", exc)
+            ErrorDetailDialog("Gagal Membuat CAPCUT_SUMMARY.md", msg, parent=self).exec()
 
     def generate_csv_file(self):
         if not self.project_dir:
             return
-        csv_path = write_capcut_csv(
-            project_dir=self.project_dir,
-            segments=self.segments,
-            video_dir=self.video_dir,
-            audio_dir=self.audio_dir,
-            take_sec=self.take_sec,
-            skip_sec=self.skip_sec,
-            speed=self.speed,
-            probe_video=True,
-        )
-        QMessageBox.information(
-            self,
-            "CSV Tersimpan",
-            f"CAPCUT_SUMMARY.csv berhasil dibuat:\n{csv_path}",
-        )
+        try:
+            csv_path = write_capcut_csv(
+                project_dir=self.project_dir,
+                segments=self.segments,
+                video_dir=self.video_dir,
+                audio_dir=self.audio_dir,
+                take_sec=self.take_sec,
+                skip_sec=self.skip_sec,
+                speed=self.speed,
+                probe_video=True,
+            )
+            QMessageBox.information(
+                self,
+                "CSV Tersimpan",
+                f"CAPCUT_SUMMARY.csv berhasil dibuat:\n{csv_path}",
+            )
+        except Exception as exc:
+            msg = log_exception("CapCutTab.generate_csv_file", exc)
+            ErrorDetailDialog("Gagal Export CSV", msg, parent=self).exec()
 
     def generate_srt_file(self):
         if not self.project_dir:
             return
-        srt_path = write_capcut_srt(
-            project_dir=self.project_dir,
-            segments=self.segments,
-            video_dir=self.video_dir,
-            audio_dir=self.audio_dir,
-            take_sec=self.take_sec,
-            skip_sec=self.skip_sec,
-            speed=self.speed,
-            probe_video=True,
-        )
-        QMessageBox.information(
-            self,
-            "Subtitle SRT Tersimpan",
-            f"CAPCUT_SUBTITLES.srt siap di-drag ke CapCut:\n{srt_path}",
-        )
+        try:
+            srt_path = write_capcut_srt(
+                project_dir=self.project_dir,
+                segments=self.segments,
+                video_dir=self.video_dir,
+                audio_dir=self.audio_dir,
+                take_sec=self.take_sec,
+                skip_sec=self.skip_sec,
+                speed=self.speed,
+                probe_video=True,
+            )
+            QMessageBox.information(
+                self,
+                "Subtitle SRT Tersimpan",
+                f"CAPCUT_SUBTITLES.srt siap di-drag ke CapCut:\n{srt_path}",
+            )
+        except Exception as exc:
+            msg = log_exception("CapCutTab.generate_srt_file", exc)
+            ErrorDetailDialog("Gagal Export Subtitle .SRT", msg, parent=self).exec()
 
     def generate_master_vo_file(self):
         if not self.project_dir:
             return
-        wav_path, stats = export_master_vo_track(
+        if (self._master_thread is not None and self._master_thread.isRunning()) or (
+            self._rough_thread is not None and self._rough_thread.isRunning()
+        ):
+            return
+        self.export_master_vo_btn.setEnabled(False)
+        self.render_rough_cut_btn.setEnabled(False)
+        self.render_status_label.setText("Menyusun CAPCUT_MASTER_VO.wav...")
+
+        thread = QThread()
+        worker = MasterVOWorker(
             project_dir=self.project_dir,
             segments=self.segments,
             video_dir=self.video_dir,
@@ -411,8 +498,21 @@ class CapCutTab(QWidget):
             take_sec=self.take_sec,
             skip_sec=self.skip_sec,
             speed=self.speed,
-            probe_video=True,
         )
+        self._master_thread = thread
+        self._master_worker = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.succeeded.connect(self._on_master_vo_succeeded)
+        worker.failed.connect(self._on_master_vo_failed)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(lambda t=thread, w=worker: self._cleanup_master_worker(t, w))
+        thread.start()
+
+    def _on_master_vo_succeeded(self, wav_path: str, stats: dict):
+        self.export_master_vo_btn.setEnabled(True)
+        self.render_rough_cut_btn.setEnabled(True)
+        self.render_status_label.setText(f"Selesai: {os.path.basename(wav_path)}")
         overflow = stats.get("overflow_parts") or []
         overflow_note = f"\nPart terpotong (VO > durasi klip): {', '.join(overflow)}" if overflow else ""
         QMessageBox.information(
@@ -426,6 +526,23 @@ class CapCutTab(QWidget):
                 f"{overflow_note}"
             ),
         )
+
+    def _on_master_vo_failed(self, message: str):
+        self.export_master_vo_btn.setEnabled(True)
+        self.render_rough_cut_btn.setEnabled(True)
+        self.render_status_label.setText("")
+        ErrorDetailDialog("Gagal Export Master VO (.WAV)", message, parent=self).exec()
+
+    def _cleanup_master_worker(self, thread: QThread | None = None, worker: MasterVOWorker | None = None):
+        t = thread or self._master_thread
+        w = worker or self._master_worker
+        if t is not None:
+            t.deleteLater()
+        if w is not None:
+            w.deleteLater()
+        if thread is None or self._master_thread is thread:
+            self._master_thread = None
+            self._master_worker = None
 
     def _set_render_ui(self, rendering: bool, status_text: str = ""):
         self.export_master_vo_btn.setEnabled(not rendering)
@@ -447,8 +564,8 @@ class CapCutTab(QWidget):
             return
 
         self._stop_event.clear()
-        self._rough_thread = QThread()
-        self._rough_worker = RoughCutWorker(
+        thread = QThread()
+        worker = RoughCutWorker(
             project_dir=self.project_dir,
             segments=self.segments,
             video_dir=self.video_dir,
@@ -459,15 +576,17 @@ class CapCutTab(QWidget):
             encoder=self.encoder,
             stop_event=self._stop_event,
         )
-        self._rough_worker.moveToThread(self._rough_thread)
-        self._rough_thread.started.connect(self._rough_worker.run)
-        self._rough_worker.progress.connect(self._on_rough_progress)
-        self._rough_worker.succeeded.connect(self._on_rough_succeeded)
-        self._rough_worker.failed.connect(self._on_rough_failed)
-        self._rough_worker.finished.connect(self._rough_thread.quit)
-        self._rough_thread.finished.connect(self._cleanup_rough_worker)
+        self._rough_thread = thread
+        self._rough_worker = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_rough_progress)
+        worker.succeeded.connect(self._on_rough_succeeded)
+        worker.failed.connect(self._on_rough_failed)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(lambda t=thread, w=worker: self._cleanup_rough_worker(t, w))
         self._set_render_ui(True, "Merender CAPCUT_ROUGH_CUT.mp4...")
-        self._rough_thread.start()
+        thread.start()
 
     def stop_rough_cut_render(self):
         if self._rough_thread is not None and self._rough_thread.isRunning():
@@ -494,23 +613,33 @@ class CapCutTab(QWidget):
         else:
             QMessageBox.critical(self, "Render Rough-Cut Gagal", message)
 
-    def _cleanup_rough_worker(self):
-        if self._rough_thread is not None:
-            self._rough_thread.deleteLater()
-        if self._rough_worker is not None:
-            self._rough_worker.deleteLater()
-        self._rough_thread = None
-        self._rough_worker = None
-        self._stop_event.clear()
+    def _cleanup_rough_worker(self, thread: QThread | None = None, worker: RoughCutWorker | None = None):
+        t = thread or self._rough_thread
+        w = worker or self._rough_worker
+        if t is not None:
+            t.deleteLater()
+        if w is not None:
+            w.deleteLater()
+        if thread is None or self._rough_thread is thread:
+            self._rough_thread = None
+            self._rough_worker = None
+            self._stop_event.clear()
 
-    def shutdown_background_tasks(self):
+    def shutdown_background_tasks(self) -> list[QThread]:
         self._stop_event.set()
+        dangling: list[QThread] = []
         if self._rough_thread is not None and self._rough_thread.isRunning():
             self._rough_thread.quit()
-            self._rough_thread.wait(2500)
+            if not self._rough_thread.wait(2500):
+                dangling.append(self._rough_thread)
+        if self._master_thread is not None and self._master_thread.isRunning():
+            self._master_thread.quit()
+            if not self._master_thread.wait(2500):
+                dangling.append(self._master_thread)
+        return dangling
 
     def _open_dir(self, path: str):
         if not path:
             return
         os.makedirs(path, exist_ok=True)
-        os.startfile(path)
+        safe_open_path(path, self)

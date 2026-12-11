@@ -37,9 +37,9 @@ class TestUISmoke(unittest.TestCase):
                  patch("ui.widgets.voice_tab.save_glossary"):
                 win = MainWindow()
                 try:
-                    self.assertIn("V4.6", win.windowTitle())
+                    self.assertIn("V4.7", win.windowTitle())
                     labels = [lbl.text() for lbl in win.findChildren(QLabel)]
-                    self.assertTrue(any("v4.6" in t for t in labels))
+                    self.assertTrue(any("v4.7" in t for t in labels))
 
                     # TimestampTab checks
                     self.assertGreaterEqual(win.timestamp_tab.table.columnWidth(6), 112)
@@ -178,6 +178,71 @@ class TestUISmoke(unittest.TestCase):
             vo.reference_path = ""
             vo.tts_engine_combo.setCurrentIndex(vo.tts_engine_combo.findData("draft_male"))
             vo.ensure_engine()
+
+            # open_wav / play_part_wav on empty part.output never opens folder
+            empty_part = Part(number=2, text="Kosong")
+            empty_part.output = ""
+            vo.output_dir = str(Path(tempfile.gettempdir()))
+            with patch("ui.widgets.voice_tab.QMessageBox.information") as mock_info, \
+                 patch("ui.widgets.voice_tab.safe_open_path") as mock_open:
+                vo.open_wav(empty_part)
+                mock_open.assert_not_called()
+                mock_info.assert_called_once()
+
+            # MiniAudioPlayer.release_if_matching releases file & directory locks
+            vo.player_bar._current_path = str(Path(tempfile.gettempdir()) / "sample_vo.wav")
+            vo.player_bar.release_if_matching(str(Path(tempfile.gettempdir())))
+            self.assertEqual(vo.player_bar._current_path, "")
+
+            # Diff-check in sync_from_segments skips rebuild when signatures match
+            seg1 = TimestampSegment(part_number=1, kind="narration", start="00:00", end="00:10", text="Teks sama")
+            vo.output_dir = ""
+            vo.sync_from_segments([seg1], silent=True)
+            with patch.object(vo, "refresh_cards") as mock_refresh:
+                vo.sync_from_segments([seg1], silent=True)
+                mock_refresh.assert_not_called()
+
+    def test_corrupt_manifest_recovery_and_crash_guard_helpers(self):
+        from core.crash_guard import install_crash_handlers, prune_directory_cache, write_json_atomic, write_text_atomic
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            install_crash_handlers("JIMAT TEST")
+            p_txt = write_text_atomic(tmp_path / "out.txt", "halo")
+            self.assertEqual(p_txt.read_text(encoding="utf-8"), "halo")
+            p_json = write_json_atomic(tmp_path / "out.json", {"ok": True})
+            self.assertIn("ok", p_json.read_text(encoding="utf-8"))
+
+            cache_dir = tmp_path / "cache"
+            cache_dir.mkdir()
+            import time as _time
+            for i in range(5):
+                f = cache_dir / f"item_{i}.jpg"
+                f.write_bytes(b"x")
+                os.utime(f, (1000 + i, 1000 + i))
+            removed = prune_directory_cache(cache_dir, max_files=2, pattern="*.jpg")
+            self.assertEqual(removed, 3)
+            self.assertEqual(len(list(cache_dir.glob("*.jpg"))), 2)
+
+            # MainWindow.refresh_assets recovers cleanly when manifest is corrupt JSON
+            inp = tmp_path / "01_INPUT"
+            (inp / "skrip").mkdir(parents=True)
+            (inp / "video").mkdir(parents=True)
+            (inp / "skrip" / "story.txt").write_text("[00:00] A\n[00:10] B", encoding="utf-8")
+            (inp / "video" / "film.mp4").write_bytes(b"mp4")
+            out_proj = tmp_path / "02_OUTPUT" / "film"
+            out_proj.mkdir(parents=True)
+            (out_proj / "timestamps_validated.json").write_text("{CORRUPT_JSON", encoding="utf-8")
+
+            with patch("core.settings_store.SETTINGS_FILE", tmp_path / "missing_cfg.json"), \
+                 patch("ui.main_window.get_shared_assets_dir", return_value=inp), \
+                 patch("ui.main_window.get_default_capcut_root", return_value=out_proj), \
+                 patch("ui.main_window.probe_video_duration", return_value=60.0):
+                win = MainWindow()
+                try:
+                    self.assertIsNotNone(win)
+                finally:
+                    win.close()
 
 
 if __name__ == "__main__":
